@@ -1,0 +1,13 @@
+{
+  "$schema": "https://pi.dev/schemas/models.schema.json",
+  "providers": {
+    "__PROVIDER_ID__": {
+      "baseUrl": "__API_BASE_URL__",
+      "api": "openai-completions",
+      "apiKey": "__API_KEY__",
+      "models": [
+        { "id": "__MODEL_ID__" }
+      ]
+    }
+  }
+}

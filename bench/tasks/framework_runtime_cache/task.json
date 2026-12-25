@@ -1,0 +1,12 @@
+{
+  "id": "framework_runtime_cache",
+  "name": "推理运行时：LRU KV cache + 优先级调度整合",
+  "domain": "framework",
+  "fail_to_pass": [
+    "hidden_tests/test_hidden_runtime.py"
+  ],
+  "pass_to_pass": [
+    "tests/test_runtime.py"
+  ],
+  "protected_tests": "tests"
+}

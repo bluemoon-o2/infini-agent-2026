@@ -1,0 +1,49 @@
+diff --git a/netclient/client.py b/netclient/client.py
+index 24c9181..9fe57d9 100644
+--- a/netclient/client.py
++++ b/netclient/client.py
+@@ -1,5 +1,5 @@
+ from .errors import TransportError
+-from .policy import delay_for
++from .policy import IDEMPOTENT_METHODS, delay_for
+ 
+ 
+ class Client:
+@@ -14,5 +14,16 @@ class Client:
+         self.attempts = 0
+ 
+     def request(self, method, path, **kwargs):
+-        self.attempts += 1
+-        return self.transport(method, path, **kwargs)
++        method = method.upper()
++        limit = self.max_attempts if method in IDEMPOTENT_METHODS else 1
++        last_error = None
++        for attempt in range(1, limit + 1):
++            self.attempts += 1
++            try:
++                return self.transport(method, path, **kwargs)
++            except TransportError as error:
++                last_error = error
++                if not error.retryable or attempt >= limit:
++                    raise
++                self.sleep(delay_for(attempt, self.base_delay, self.max_delay, error.retry_after))
++        raise last_error
+diff --git a/netclient/policy.py b/netclient/policy.py
+index 95a90fa..12c4134 100644
+--- a/netclient/policy.py
++++ b/netclient/policy.py
+@@ -1,4 +1,13 @@
++IDEMPOTENT_METHODS = frozenset({"GET", "HEAD", "PUT", "DELETE", "OPTIONS"})
++
++
+ def delay_for(attempt, base_delay=0.5, max_delay=8.0, retry_after=None):
+     if max_delay <= 0 or base_delay < 0:
+         raise ValueError("invalid delay bounds")
+-    return base_delay
++    if not isinstance(attempt, int) or isinstance(attempt, bool) or attempt < 1:
++        raise ValueError("attempt must be a positive integer")
++    if retry_after is not None:
++        delay = retry_after
++    else:
++        delay = base_delay * (2 ** (attempt - 1))
++    return max(0.0, min(float(max_delay), float(delay)))

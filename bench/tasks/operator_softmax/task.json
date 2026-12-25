@@ -1,0 +1,12 @@
+{
+  "id": "operator_softmax",
+  "name": "数值稳定 softmax（1D/2D + axis + 校验）",
+  "domain": "operator",
+  "fail_to_pass": [
+    "hidden_tests/test_hidden_softmax.py"
+  ],
+  "pass_to_pass": [
+    "tests/test_softmax.py"
+  ],
+  "protected_tests": "tests"
+}

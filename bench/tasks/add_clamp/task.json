@@ -1,0 +1,12 @@
+{
+  "id": "add_clamp",
+  "name": "新增 clamp 并更新包导出",
+  "domain": "general",
+  "fail_to_pass": [
+    "hidden_tests/test_hidden_clamp.py"
+  ],
+  "pass_to_pass": [
+    "tests/test_math.py"
+  ],
+  "protected_tests": "tests"
+}

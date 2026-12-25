@@ -1,0 +1,12 @@
+{
+  "id": "layered_config",
+  "name": "多层配置合并：深合并 + 类型转换 + 校验",
+  "domain": "general",
+  "fail_to_pass": [
+    "hidden_tests/test_hidden_config.py"
+  ],
+  "pass_to_pass": [
+    "tests/test_config.py"
+  ],
+  "protected_tests": "tests"
+}

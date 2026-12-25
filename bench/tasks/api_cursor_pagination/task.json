@@ -1,0 +1,12 @@
+{
+  "id": "api_cursor_pagination",
+  "name": "API 游标分页：不透明 cursor + 兼容旧分页",
+  "domain": "general",
+  "fail_to_pass": [
+    "hidden_tests/test_hidden_pagination.py"
+  ],
+  "pass_to_pass": [
+    "tests/test_pagination.py"
+  ],
+  "protected_tests": "tests"
+}

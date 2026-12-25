@@ -1,0 +1,1813 @@
+--- a/csrc/engine/infer_engine.cpp
++++ b/csrc/engine/infer_engine.cpp
+@@ -437,6 +437,7 @@
+         to_device(slot_mapping),
+         to_device(mamba_init_state_indices),
+         to_device(mamba_final_state_indices),
++        to_device(mamba_snapshot_state_indices),
+         to_device_vec(pixel_values),
+         to_device_vec(image_bound),
+         to_device_vec(pixel_position_ids),
+@@ -449,7 +450,8 @@
+         preserve_target_hidden_device
+             ? target_hidden_states
+             : to_device(target_hidden_states),
+-        sample_all_positions};
++        sample_all_positions,
++        mtp_mode};
+     input.logical_kv_upper_bound = logical_kv_upper_bound;
+ 
+     auto &attn_metadata = forward_context.attn_metadata;
+@@ -469,7 +471,8 @@
+     forward_context.mamba_metadata = {
+         input.input_offsets,
+         input.mamba_init_state_indices,
+-        input.mamba_final_state_indices};
++        input.mamba_final_state_indices,
++        input.mamba_snapshot_state_indices};
+ 
+     forward_context.mm_metadata = {
+         image_req_ids,
+--- a/csrc/engine/rank_worker.cpp
++++ b/csrc/engine/rank_worker.cpp
+@@ -767,6 +767,8 @@
+                             size_t logical_kv_upper_bound = 0;
+                             if (finite_paged_decode_profile_
+                                 && !local_args.sample_all_positions
++                                && !local_args.mtp_mode
++                                && !local_args.target_hidden_states
+                                 && effective_args.input_ids && *effective_args.input_ids
+                                 && effective_args.input_ids.value()->ndim() == 2
+                                 && effective_args.input_ids.value()->size(0) == 1
+@@ -835,10 +837,11 @@
+                             const char *eager_reason = !enable_graph_compiling_        ? "graphs_disabled"
+                                                      : rank_info_.pp_size != 1         ? "pipeline_graph_not_supported"
+                                                      : local_args.sample_all_positions ? "all_positions_not_compiled"
++                                                     : local_args.mtp_mode            ? "mtp_mode"
+                                                                                        : "no_matching_plan";
+                             // Packed all-position runs do not match the one-token-per-request
+                             // output shape captured by the compiled decode graphs.
+-                            if (!local_args.sample_all_positions && enable_graph_compiling_ && rank_info_.pp_size == 1) {
++                            if (!local_args.sample_all_positions && !local_args.mtp_mode && enable_graph_compiling_ && rank_info_.pp_size == 1) {
+                                 GraphCompiler::Compiled compiled{nullptr, nullptr};
+                                 {
+                                     const auto lookup_input = effective_args.to_model_input(
+--- a/csrc/engine/rank_worker.hpp
++++ b/csrc/engine/rank_worker.hpp
+@@ -66,6 +66,8 @@
+         std::optional<infinilm::runtime::Tensor> mamba_init_state_indices;
+         /// Mamba state cache indices written with the final state of each request forward.
+         std::optional<infinilm::runtime::Tensor> mamba_final_state_indices;
++        /// Optional per-token mamba state snapshot rows `[query_len, num_requests]`.
++        std::optional<infinilm::runtime::Tensor> mamba_snapshot_state_indices;
+         /// Image pixel values for multi-modal models.
+         std::optional<std::vector<infinilm::runtime::Tensor>> pixel_values;
+         /// Image placeholder bounds for MiniCPM-V style replacement.
+@@ -88,6 +90,8 @@
+         std::optional<infinilm::runtime::Tensor> target_hidden_states;
+         /// Sample logits at every packed input position instead of one token per request.
+         bool sample_all_positions{false};
++        /// Run the integrated multi-token-prediction head instead of the target model.
++        bool mtp_mode{false};
+ 
+         float temperature{1};
+ 
+--- a/csrc/global_state/forward_context.hpp
++++ b/csrc/global_state/forward_context.hpp
+@@ -105,6 +105,10 @@
+     std::optional<infinilm::runtime::Tensor> init_state_indices;
+     /// State cache indices written with the final state of each request forward.
+     std::optional<infinilm::runtime::Tensor> final_state_indices;
++    /// Optional per-token state snapshot rows: shape `[query_len, num_requests]`.
++    /// When present, recurrent state layers execute token-by-token and persist
++    /// each intermediate state so speculative verification can accept a prefix.
++    std::optional<infinilm::runtime::Tensor> snapshot_state_indices;
+ };
+ 
+ struct ForwardContext {
+--- a/csrc/models/infinilm_model.hpp
++++ b/csrc/models/infinilm_model.hpp
+@@ -47,6 +47,8 @@
+         std::optional<infinilm::runtime::Tensor> mamba_init_state_indices;
+         /// Mamba state cache indices written with the final state of each request forward, of shape `[num_requests]`.
+         std::optional<infinilm::runtime::Tensor> mamba_final_state_indices;
++        /// Optional per-token mamba state snapshot rows `[query_len, num_requests]`.
++        std::optional<infinilm::runtime::Tensor> mamba_snapshot_state_indices;
+         /// Image pixel values for multi-modal models.
+         /// Vector of tensors. Shape is model-specific (e.g. LLaVA: [batch, 3, H, W], MiniCPM-V: [n_patch, 3, filter_H, H * W / filter_H]).
+         std::optional<std::vector<infinilm::runtime::Tensor>> pixel_values;
+@@ -73,6 +75,8 @@
+         std::optional<infinilm::runtime::Tensor> target_hidden_states;
+         /// Preserve logits for every packed position for speculative/MTP callers.
+         bool sample_all_positions{false};
++        /// Run the integrated multi-token-prediction head instead of the target model.
++        bool mtp_mode{false};
+         size_t logical_kv_upper_bound{0};
+     };
+ 
+--- a/csrc/models/qwen3_5/qwen3_5_decoderLayer.cpp
++++ b/csrc/models/qwen3_5/qwen3_5_decoderLayer.cpp
+@@ -12,7 +12,8 @@
+                                        size_t layer_idx,
+                                        const engine::distributed::RankInfo &rank_info,
+                                        backends::AttentionBackend attention_backend,
+-                                       const layers::moe::EPConfig &ep_config)
++                                       const layers::moe::EPConfig &ep_config,
++                                       const std::string &layer_type_override)
+     : layer_idx_(layer_idx) {
+     runtime.assertOwnerThread();
+     if (runtime.isGraphRecording()) {
+@@ -23,8 +24,12 @@
+         || (rank_info.tp_size > 1 && !rank_info.comm)) {
+         throw std::invalid_argument("Invalid explicit Qwen35 decoder construction resources");
+     }
+-    const auto layer_types = model_config->get<std::vector<std::string>>("layer_types");
+-    layer_type_ = layer_types.at(layer_idx);
++    if (!layer_type_override.empty()) {
++        layer_type_ = layer_type_override;
++    } else {
++        const auto layer_types = model_config->get<std::vector<std::string>>("layer_types");
++        layer_type_ = layer_types.at(layer_idx);
++    }
+     if (layer_type_ != "linear_attention" && layer_type_ != "full_attention") {
+         throw std::invalid_argument("Qwen35 decoder has unsupported layer_type");
+     }
+--- a/csrc/models/qwen3_5/qwen3_5_decoderLayer.hpp
++++ b/csrc/models/qwen3_5/qwen3_5_decoderLayer.hpp
+@@ -16,7 +16,8 @@
+                        size_t layer_idx,
+                        const engine::distributed::RankInfo &rank_info,
+                        backends::AttentionBackend attention_backend,
+-                       const layers::moe::EPConfig &ep_config);
++                       const layers::moe::EPConfig &ep_config,
++                       const std::string &layer_type_override = "");
+ 
+     std::tuple<infinilm::runtime::Tensor, infinilm::runtime::Tensor> forward(const infinilm::runtime::Tensor &positions,
+                                                                              infinilm::runtime::Tensor &hidden_states,
+--- a/csrc/models/qwen3_5/qwen3_5_for_causal_lm.cpp
++++ b/csrc/models/qwen3_5/qwen3_5_for_causal_lm.cpp
+@@ -11,6 +11,135 @@
+ 
+ namespace infinilm::models::qwen3_5 {
+ 
++Qwen35MtpHead::Qwen35MtpHead(infinilm::runtime::Runtime &runtime,
++                             std::shared_ptr<infinilm::config::ModelConfig> model_config,
++                             const engine::distributed::RankInfo &rank_info,
++                             backends::AttentionBackend attention_backend,
++                             const layers::moe::EPConfig &ep_config) {
++    runtime.assertOwnerThread();
++    if (runtime.isGraphRecording()) {
++        throw std::logic_error("Qwen35 MTP head construction requires eager Runtime");
++    }
++    if (!model_config || rank_info.device != runtime.device() || rank_info.tp_size <= 0
++        || rank_info.tp_rank < 0 || rank_info.tp_rank >= rank_info.tp_size
++        || (rank_info.tp_size > 1 && !rank_info.comm)) {
++        throw std::invalid_argument("Invalid explicit Qwen35 MTP head construction resources");
++    }
++    const auto dtype = model_config->get_dtype();
++    hidden_size_ = model_config->get<size_t>("hidden_size");
++    const double rms_norm_eps = model_config->get<double>("rms_norm_eps");
++    const size_t num_hidden_layers = model_config->get<size_t>("num_hidden_layers");
++    try {
++        pre_fc_norm_embedding_ = this->bind_child(
++            "pre_fc_norm_embedding",
++            std::make_shared<infinilm::layers::RMSNorm>(runtime, hidden_size_, rms_norm_eps, dtype));
++        pre_fc_norm_hidden_ = this->bind_child(
++            "pre_fc_norm_hidden",
++            std::make_shared<infinilm::layers::RMSNorm>(runtime, hidden_size_, rms_norm_eps, dtype));
++        fc_ = this->bind_child(
++            "fc",
++            std::make_shared<infinilm::layers::linear::ReplicatedLinear>(
++                runtime, hidden_size_ * 2, hidden_size_, false, dtype));
++        layer_ = this->bind_child(
++            "layers.0",
++            std::make_shared<Qwen35DecoderLayer>(
++                runtime, model_config, num_hidden_layers, rank_info,
++                attention_backend, ep_config, "full_attention"));
++        norm_ = this->bind_child(
++            "norm",
++            std::make_shared<infinilm::layers::RMSNorm>(runtime, hidden_size_, rms_norm_eps, dtype));
++    } catch (...) {
++        try {
++            runtime.syncStream();
++        } catch (...) { std::terminate(); }
++        throw;
++    }
++}
++
++infinilm::runtime::Tensor Qwen35MtpHead::forward(
++    const infinilm::runtime::Tensor &embeddings,
++    const infinilm::runtime::Tensor &position_ids,
++    const infinilm::runtime::Tensor &target_hidden_states,
++    global_state::ForwardContext &forward_context) const {
++    auto &runtime = forward_context.require_runtime();
++    runtime.assertOwnerThread();
++    if (!embeddings || !position_ids || !target_hidden_states) {
++        throw std::invalid_argument("Qwen35 MTP head forward requires embeddings, positions and target hidden states");
++    }
++    if (embeddings->shape() != target_hidden_states->shape()) {
++        throw std::invalid_argument("Qwen35 MTP head embeddings and target hidden shapes differ");
++    }
++    const auto embed_norm = pre_fc_norm_embedding_->forward(runtime, embeddings);
++    const auto hidden_norm = pre_fc_norm_hidden_->forward(runtime, target_hidden_states);
++    auto fused_shape = embed_norm->shape();
++    if (fused_shape.empty() || fused_shape.back() != hidden_size_) {
++        throw std::invalid_argument("Qwen35 MTP head hidden dimension mismatch");
++    }
++    fused_shape.back() = hidden_size_ * 2;
++    auto fused = infinilm::runtime::Tensor::empty(runtime, fused_shape, embed_norm->dtype());
++    const auto last_dim = fused_shape.size() - 1;
++    fused->narrow({{last_dim, 0, hidden_size_}})->copy_from(runtime, embed_norm);
++    fused->narrow({{last_dim, hidden_size_, hidden_size_}})->copy_from(runtime, hidden_norm);
++    auto hidden_states = fc_->forward(runtime, fused);
++    infinilm::runtime::Tensor residual;
++    std::tie(hidden_states, residual) =
++        layer_->forward(position_ids, hidden_states, residual, forward_context);
++    norm_->forward_inplace(runtime, hidden_states, residual);
++    return hidden_states;
++}
++
++InfinilmModel::Output Qwen35ForCausalLM::forward(
++    const Input &input,
++    global_state::ForwardContext &forward_context) const {
++    if (!input.mtp_mode) {
++        return Base::forward(input, forward_context);
++    }
++    if (forward_context.runtime == nullptr) {
++        throw std::invalid_argument("Qwen3.5 MTP forward requires an explicit Runtime");
++    }
++    auto &runtime = forward_context.require_runtime();
++    runtime.assertOwnerThread();
++    if (!input.input_ids.has_value() || !input.position_ids.has_value()
++        || !input.target_hidden_states.has_value()) {
++        throw std::invalid_argument(
++            "Qwen3.5 MTP forward requires input_ids, position_ids and target_hidden_states");
++    }
++    auto embeddings = this->model_->embed_tokens(input.input_ids.value(), forward_context);
++    auto hidden_states = mtp_->forward(
++        embeddings, input.position_ids.value(), input.target_hidden_states.value(),
++        forward_context);
++
++    auto lm_head_input = hidden_states;
++    if (!input.sample_all_positions && input.input_offsets.has_value()) {
++        const size_t num_requests = input.input_offsets.value()->numel() - 1;
++        const bool is_packed = hidden_states->ndim() == 3
++                            && hidden_states->size(0) == 1
++                            && hidden_states->size(1) > num_requests;
++        if (is_packed) {
++            auto end_offsets = input.input_offsets.value()->narrow({{0, 1, num_requests}});
++            auto last_token_positions = infinilm::runtime::Tensor::empty(
++                runtime, end_offsets->shape(), end_offsets->dtype());
++            infinilm::execution::submit<infini::ops::Add>(
++                runtime,
++                infini::ops::Add::DefaultConfig(runtime.device().type()),
++                end_offsets, mtp_last_token_shift_, last_token_positions);
++            INFINILM_TRACE_OP(Add, last_token_positions);
++            auto packed_hidden = hidden_states->view(
++                {hidden_states->size(1), hidden_states->size(2)});
++            auto gathered_hidden = infinilm::runtime::Tensor::empty(
++                runtime, {num_requests, hidden_states->size(2)}, packed_hidden->dtype());
++            infinilm::execution::submit<infini::ops::Embedding>(
++                runtime,
++                infini::ops::Embedding::DefaultConfig(runtime.device().type()),
++                last_token_positions, packed_hidden, gathered_hidden);
++            INFINILM_TRACE_OP(Embedding, gathered_hidden);
++            lm_head_input = gathered_hidden->view({1, num_requests, hidden_states->size(2)});
++        }
++    }
++    auto logits = lm_head_->forward(runtime, lm_head_input);
++    return {logits, hidden_states};
++}
++
+ std::shared_ptr<infinilm::config::ModelConfig> prepare_qwen3_5_model_config(std::shared_ptr<infinilm::config::ModelConfig> model_config) {
+     if (!model_config) {
+         throw std::invalid_argument("Qwen3.5 requires configuration");
+--- a/csrc/models/qwen3_5/qwen3_5_for_causal_lm.hpp
++++ b/csrc/models/qwen3_5/qwen3_5_for_causal_lm.hpp
+@@ -7,6 +7,28 @@
+ 
+ namespace infinilm::models::qwen3_5 {
+ 
++class Qwen35MtpHead : public infinilm::weights::ModelWeights {
++public:
++    Qwen35MtpHead(infinilm::runtime::Runtime &runtime,
++                  std::shared_ptr<infinilm::config::ModelConfig> model_config,
++                  const engine::distributed::RankInfo &rank_info,
++                  backends::AttentionBackend attention_backend,
++                  const layers::moe::EPConfig &ep_config);
++
++    infinilm::runtime::Tensor forward(const infinilm::runtime::Tensor &embeddings,
++                                      const infinilm::runtime::Tensor &position_ids,
++                                      const infinilm::runtime::Tensor &target_hidden_states,
++                                      global_state::ForwardContext &forward_context) const;
++
++protected:
++    std::shared_ptr<infinilm::layers::RMSNorm> pre_fc_norm_embedding_;
++    std::shared_ptr<infinilm::layers::RMSNorm> pre_fc_norm_hidden_;
++    std::shared_ptr<infinilm::layers::linear::ReplicatedLinear> fc_;
++    std::shared_ptr<Qwen35DecoderLayer> layer_;
++    std::shared_ptr<infinilm::layers::RMSNorm> norm_;
++    size_t hidden_size_;
++};
++
+ class Qwen35ForCausalLM
+     : public infinilm::layers::causal_lm_templates::TextCausalLM<Qwen35Model> {
+ public:
+@@ -16,7 +38,33 @@
+                       const engine::distributed::RankInfo &rank_info,
+                       backends::AttentionBackend attention_backend,
+                       const layers::moe::EPConfig &ep_config)
+-        : Base(runtime, model_config, rank_info, attention_backend, ep_config) {}
++        : Base(runtime, model_config, rank_info, attention_backend, ep_config) {
++        runtime.assertOwnerThread();
++        if (runtime.isGraphRecording()) {
++            throw std::logic_error("Qwen35 MTP construction requires eager Runtime");
++        }
++        try {
++            mtp_ = this->bind_child("mtp", std::make_shared<Qwen35MtpHead>(
++                                                  runtime, model_config, rank_info,
++                                                  attention_backend, ep_config));
++            int32_t shift_value = -1;
++            auto shift_host = infinilm::runtime::Tensor::from_blob(
++                &shift_value, {1}, infinilm::runtime::DataType::kInt32,
++                infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu});
++            mtp_last_token_shift_ = infinilm::runtime::Tensor::empty(
++                runtime, {1}, infinilm::runtime::DataType::kInt32);
++            mtp_last_token_shift_->copy_from(runtime, shift_host);
++            runtime.syncStream();
++        } catch (...) {
++            try {
++                runtime.syncStream();
++            } catch (...) { std::terminate(); }
++            throw;
++        }
++    }
++
++    Output forward(const Input &input,
++                   global_state::ForwardContext &forward_context) const override;
+ 
+     void reset_cache(const cache::CacheConfig *cache_config,
+                      global_state::ForwardContext &forward_context,
+@@ -32,7 +80,14 @@
+             this->cache_config_ = cache_config->unique_copy();
+         }
+         this->model().reset_cache(cache_config, forward_context, attention_backend, rank_info);
++        if (cache_config != nullptr) {
++            this->model().append_mtp_cache(cache_config, forward_context, attention_backend, rank_info);
++        }
+     }
++
++protected:
++    std::shared_ptr<Qwen35MtpHead> mtp_;
++    infinilm::runtime::Tensor mtp_last_token_shift_;
+ };
+ 
+ std::shared_ptr<infinilm::config::ModelConfig> prepare_qwen3_5_model_config(
+--- a/csrc/models/qwen3_5/qwen3_5_model.cpp
++++ b/csrc/models/qwen3_5/qwen3_5_model.cpp
+@@ -162,4 +162,62 @@
+     forward_context.ssm_state_vec = std::move(cache_vectors.ssm_state_tensors);
+ }
+ 
++void Qwen35ModelBase::append_mtp_cache(
++    const cache::CacheConfig *cache_config,
++    global_state::ForwardContext &forward_context,
++    backends::AttentionBackend attention_backend,
++    const engine::distributed::RankInfo &rank_info) const {
++    if (nullptr == cache_config) {
++        return;
++    }
++    auto &runtime = forward_context.require_runtime();
++    const size_t head_dim = model_config_->get<size_t>("head_dim");
++    const size_t num_key_value_heads = model_config_->get<size_t>("num_key_value_heads");
++    const size_t max_position_embeddings = model_config_->get<size_t>("max_position_embeddings");
++    const auto &kv_cache_dtype = model_config_->get_kv_cache_dtype();
++    infinilm::runtime::Tensor pending_kv_cache;
++    try {
++        switch (attention_backend) {
++        case backends::AttentionBackend::STATIC_ATTN: {
++            auto static_kv_cache_config = dynamic_cast<const cache::StaticKVCacheConfig *>(cache_config);
++            if (nullptr == static_kv_cache_config) {
++                throw std::runtime_error("Qwen35Model: invalid static KV cache config for MTP layer");
++            }
++            pending_kv_cache = cache::StaticKVCache::create_layer_kv_cache(
++                runtime, rank_info,
++                head_dim, head_dim,
++                num_key_value_heads, num_key_value_heads,
++                max_position_embeddings,
++                kv_cache_dtype,
++                *static_kv_cache_config);
++            break;
++        }
++        case backends::AttentionBackend::FLASH_ATTN:
++        case backends::AttentionBackend::PAGED_ATTN: {
++            auto paged_kv_cache_config = dynamic_cast<const cache::PagedKVCacheConfig *>(cache_config);
++            if (nullptr == paged_kv_cache_config) {
++                throw std::runtime_error("Qwen35Model: invalid paged KV cache config for MTP layer");
++            }
++            pending_kv_cache = cache::PagedKVCache::create_layer_kv_cache(
++                runtime, rank_info,
++                head_dim, head_dim,
++                num_key_value_heads, num_key_value_heads,
++                kv_cache_dtype,
++                *paged_kv_cache_config);
++            break;
++        }
++        default:
++            throw std::runtime_error("Qwen35Model: unsupported attention backend for MTP layer");
++        }
++    } catch (...) {
++        try {
++            runtime.syncStream();
++        } catch (...) { std::terminate(); }
++        throw;
++    }
++    forward_context.kv_cache_vec.push_back(std::move(pending_kv_cache));
++    forward_context.conv_state_vec.emplace_back();
++    forward_context.ssm_state_vec.emplace_back();
++}
++
+ } // namespace infinilm::models::qwen3_5
+--- a/csrc/models/qwen3_5/qwen3_5_model.hpp
++++ b/csrc/models/qwen3_5/qwen3_5_model.hpp
+@@ -26,6 +26,12 @@
+                      backends::AttentionBackend attention_backend,
+                      const engine::distributed::RankInfo &rank_info);
+ 
++    // Append the integrated MTP full-attention layer's KV cache (layer_idx = num_hidden_layers).
++    void append_mtp_cache(const cache::CacheConfig *cache_config,
++                          global_state::ForwardContext &forward_context,
++                          backends::AttentionBackend attention_backend,
++                          const engine::distributed::RankInfo &rank_info) const;
++
+ protected:
+     void replace_image_embeddings(infinilm::runtime::Tensor &inputs_embeds,
+                                   const infinilm::InfinilmModel::Input &input,
+@@ -56,6 +62,12 @@
+         }
+     }
+ 
++    infinilm::runtime::Tensor embed_tokens(
++        const infinilm::runtime::Tensor &input_ids,
++        infinilm::global_state::ForwardContext &forward_context) const {
++        return language_model_->embed_tokens(input_ids, forward_context);
++    }
++
+     infinilm::runtime::Tensor forward(
+         const InfinilmModel::Input &input,
+         infinilm::global_state::ForwardContext &forward_context) const {
+--- a/csrc/models/qwen3_next/qwen3_next_gated_deltanet.cpp
++++ b/csrc/models/qwen3_next/qwen3_next_gated_deltanet.cpp
+@@ -177,14 +177,64 @@
+     if (!conv_offsets || conv_offsets->ndim() != 1 || conv_offsets->numel() < 2) {
+         throw std::invalid_argument("causal conv cu_seqlens shape mismatch");
+     }
++    const auto &snapshot = mamba_metadata.snapshot_state_indices;
+     auto conv_out = infinilm::runtime::Tensor::empty(runtime, qkv->shape(), qkv->dtype());
+     const std::optional<infinilm::runtime::Tensor> no_conv_tensor;
+-    infinilm::execution::submit<infini::ops::CausalConv1d>(
+-        runtime, infinilm::execution::RecordingPolicy::HostOnly,
+-        infini::ops::CausalConv1d::DefaultConfig(runtime.device().type()),
+-        qkv, conv_weight, conv_state, no_conv_tensor,
+-        std::optional<infinilm::runtime::Tensor>{conv_offsets}, std::optional<infinilm::runtime::Tensor>{conv_initial},
+-        std::optional<infinilm::runtime::Tensor>{conv_final}, conv_out, no_conv_tensor);
++    if (snapshot.has_value() && snapshot.value()) {
++        const auto &snapshot_tensor = snapshot.value();
++        const size_t steps = snapshot_tensor->size(0);
++        const size_t num_requests = snapshot_tensor->size(1);
++        const size_t channels = qkv->size(2);
++        if (qkv->ndim() != 3 || qkv->size(0) != 1 || channels == 0
++            || num_requests == 0 || steps == 0
++            || qkv->size(1) != steps * num_requests
++            || snapshot_tensor->ndim() != 2 || !snapshot_tensor->is_contiguous()
++            || snapshot_tensor->dtype() != infinilm::runtime::DataType::kInt32
++            || snapshot_tensor->device() != runtime.device()
++            || conv_initial->numel() != num_requests) {
++            throw std::invalid_argument("snapshot causal conv requires uniform packed [steps, requests] metadata");
++        }
++        const auto dtype = qkv->dtype();
++        const size_t element_size = qkv->element_size();
++        const ptrdiff_t token_stride = qkv->stride(1);
++        auto *qkv_base = const_cast<std::byte *>(qkv->data());
++        auto *out_base = static_cast<std::byte *>(conv_out->data());
++        auto row_view = [&](size_t step) {
++            return snapshot_tensor->narrow({{0, step, 1}})->view({num_requests});
++        };
++        for (size_t step = 0; step < steps; ++step) {
++            const auto step_offset = static_cast<ptrdiff_t>(step) * token_stride * static_cast<ptrdiff_t>(element_size);
++            auto qkv_step = infinilm::runtime::Tensor::strided_from_blob(
++                qkv_base + step_offset,
++                {num_requests, 1, channels},
++                {static_cast<ptrdiff_t>(steps) * token_stride, token_stride, 1},
++                dtype, runtime.device(),
++                std::const_pointer_cast<infinilm::runtime::TensorImpl>(
++                    qkv->shared_from_this()));
++            auto out_step = infinilm::runtime::Tensor::strided_from_blob(
++                out_base + step_offset,
++                {num_requests, 1, channels},
++                {static_cast<ptrdiff_t>(steps) * token_stride, token_stride, 1},
++                dtype, runtime.device(), conv_out->shared_from_this());
++            auto init_indices = step == 0 ? conv_initial : row_view(step - 1);
++            auto final_indices = row_view(step);
++            infinilm::execution::submit<infini::ops::CausalConv1d>(
++                runtime, infinilm::execution::RecordingPolicy::HostOnly,
++                infini::ops::CausalConv1d::DefaultConfig(runtime.device().type()),
++                qkv_step, conv_weight, conv_state, no_conv_tensor,
++                std::optional<infinilm::runtime::Tensor>{},
++                std::optional<infinilm::runtime::Tensor>{init_indices},
++                std::optional<infinilm::runtime::Tensor>{final_indices},
++                out_step, no_conv_tensor);
++        }
++    } else {
++        infinilm::execution::submit<infini::ops::CausalConv1d>(
++            runtime, infinilm::execution::RecordingPolicy::HostOnly,
++            infini::ops::CausalConv1d::DefaultConfig(runtime.device().type()),
++            qkv, conv_weight, conv_state, no_conv_tensor,
++            std::optional<infinilm::runtime::Tensor>{conv_offsets}, std::optional<infinilm::runtime::Tensor>{conv_initial},
++            std::optional<infinilm::runtime::Tensor>{conv_final}, conv_out, no_conv_tensor);
++    }
+     INFINILM_TRACE_OP(CausalConv1d, conv_out);
+     auto conv_qkv = infinilm::runtime::Tensor::empty(runtime, conv_out->shape(), conv_out->dtype());
+     infinilm::execution::submit<infini::ops::Silu>(
+@@ -296,7 +346,134 @@
+     auto v = conv_qkv->narrow({{2, local_key_dim_ * 2, local_value_dim_}});
+     bool is_decode = mamba_metadata.input_offsets.value()->shape()[0] - 1 == seq_len;
+     infinilm::runtime::Tensor delta_out;
+-    if (is_decode) {
++    const auto &snapshot = mamba_metadata.snapshot_state_indices;
++    if (snapshot.has_value() && snapshot.value()) {
++        const auto &snapshot_tensor = snapshot.value();
++        const size_t steps = snapshot_tensor->size(0);
++        const size_t num_requests = snapshot_tensor->size(1);
++        if (batch_size != 1 || seq_len != steps * num_requests || num_requests == 0
++            || snapshot_tensor->ndim() != 2 || !snapshot_tensor->is_contiguous()
++            || snapshot_tensor->dtype() != infinilm::runtime::DataType::kInt32
++            || snapshot_tensor->device() != runtime.device()) {
++            throw std::invalid_argument("snapshot gated delta requires uniform packed [steps, requests] input");
++        }
++        auto ssm_state = forward_context.ssm_state_vec[layer_idx_];
++        // Build gating once for the entire packed sequence.
++        auto a_heads_full = a->as_strided(
++            {1, seq_len, local_num_value_heads_},
++            {a->stride(0), a->stride(1), 1});
++        auto b_heads_full = b->as_strided(
++            {1, seq_len, local_num_value_heads_},
++            {b->stride(0), b->stride(1), 1});
++        const auto &gating_A_log = A_log_.tensor();
++        const auto &gating_dt_bias = dt_bias_.tensor();
++        auto g = infinilm::runtime::Tensor::empty(runtime, a_heads_full->shape(), infinilm::runtime::DataType::kFloat32);
++        auto beta = infinilm::runtime::Tensor::empty(runtime, a_heads_full->shape(), infinilm::runtime::DataType::kFloat32);
++        const std::array<infinilm::runtime::Tensor, 6> gating_tensors{
++            gating_A_log, a_heads_full, b_heads_full, gating_dt_bias, g, beta};
++        for (const auto &gating_tensor : gating_tensors) {
++            if (!gating_tensor || gating_tensor->device() != runtime.device()) {
++                throw std::invalid_argument("gating Runtime/tensor device mismatch");
++            }
++        }
++        infinilm::execution::submit<infini::ops::FusedGatedDeltaNetGating>(
++            runtime, infinilm::execution::RecordingPolicy::HostOnly,
++            infini::ops::FusedGatedDeltaNetGating::DefaultConfig(runtime.device().type()),
++            gating_A_log, a_heads_full, b_heads_full, gating_dt_bias, 1.0f, 20.0f, g, beta);
++
++        const auto &delta_initial_indices = mamba_metadata.init_state_indices.value();
++        if (!delta_initial_indices || delta_initial_indices->numel() != num_requests) {
++            throw std::invalid_argument("snapshot gated delta init indices mismatch");
++        }
++        delta_out = infinilm::runtime::Tensor::empty(
++            runtime,
++            infinilm::runtime::Shape{1, seq_len, local_num_value_heads_, value_head_dim_},
++            v->dtype());
++        const size_t key_token_stride = q->stride(1);
++        const size_t value_token_stride = v->stride(1);
++        const size_t value_row = local_num_value_heads_ * value_head_dim_;
++        const size_t head_count = local_num_value_heads_;
++        const auto data_dtype = q->dtype();
++        const auto gate_dtype = g->dtype();
++        const size_t data_element = q->element_size();
++        const size_t gate_element = g->element_size();
++        auto *q_base = static_cast<std::byte *>(q->data());
++        auto *k_base = static_cast<std::byte *>(k->data());
++        auto *v_base = static_cast<std::byte *>(v->data());
++        auto *a_base = static_cast<std::byte *>(a->data());
++        auto *b_base = static_cast<std::byte *>(b->data());
++        auto *g_base = static_cast<std::byte *>(g->data());
++        auto *beta_base = static_cast<std::byte *>(beta->data());
++        auto *out_base = static_cast<std::byte *>(delta_out->data());
++        auto offset_bytes = [](std::ptrdiff_t elements, size_t element_size) {
++            return elements * static_cast<std::ptrdiff_t>(element_size);
++        };
++        auto row_view = [&](size_t step) {
++            return snapshot_tensor->narrow({{0, step, 1}})->view({num_requests});
++        };
++        for (size_t step = 0; step < steps; ++step) {
++            auto q_step = infinilm::runtime::Tensor::strided_from_blob(
++                q_base + offset_bytes(step * static_cast<ptrdiff_t>(key_token_stride), data_element),
++                {num_requests, 1, local_num_key_heads_, key_head_dim_},
++                {static_cast<ptrdiff_t>(steps) * static_cast<ptrdiff_t>(key_token_stride),
++                 static_cast<ptrdiff_t>(key_token_stride), key_head_dim_, 1},
++                data_dtype, runtime.device(), q->shared_from_this());
++            auto k_step = infinilm::runtime::Tensor::strided_from_blob(
++                k_base + offset_bytes(step * static_cast<ptrdiff_t>(key_token_stride), data_element),
++                {num_requests, 1, local_num_key_heads_, key_head_dim_},
++                {static_cast<ptrdiff_t>(steps) * static_cast<ptrdiff_t>(key_token_stride),
++                 static_cast<ptrdiff_t>(key_token_stride), key_head_dim_, 1},
++                data_dtype, runtime.device(), k->shared_from_this());
++            auto v_step = infinilm::runtime::Tensor::strided_from_blob(
++                v_base + offset_bytes(step * static_cast<ptrdiff_t>(value_token_stride), data_element),
++                {num_requests, 1, local_num_value_heads_, value_head_dim_},
++                {static_cast<ptrdiff_t>(steps) * static_cast<ptrdiff_t>(value_token_stride),
++                 static_cast<ptrdiff_t>(value_token_stride), value_head_dim_, 1},
++                data_dtype, runtime.device(), v->shared_from_this());
++            auto a_step = infinilm::runtime::Tensor::strided_from_blob(
++                a_base + offset_bytes(step * static_cast<ptrdiff_t>(a->stride(1)), data_element),
++                {num_requests, 1, head_count},
++                {static_cast<ptrdiff_t>(steps) * static_cast<ptrdiff_t>(a->stride(1)),
++                 static_cast<ptrdiff_t>(a->stride(1)), 1},
++                data_dtype, runtime.device(), a->shared_from_this());
++            auto b_step = infinilm::runtime::Tensor::strided_from_blob(
++                b_base + offset_bytes(step * static_cast<ptrdiff_t>(b->stride(1)), data_element),
++                {num_requests, 1, head_count},
++                {static_cast<ptrdiff_t>(steps) * static_cast<ptrdiff_t>(b->stride(1)),
++                 static_cast<ptrdiff_t>(b->stride(1)), 1},
++                data_dtype, runtime.device(), b->shared_from_this());
++            auto g_step = infinilm::runtime::Tensor::strided_from_blob(
++                g_base + offset_bytes(step * static_cast<ptrdiff_t>(head_count), gate_element),
++                {num_requests, 1, head_count},
++                {static_cast<ptrdiff_t>(steps) * static_cast<ptrdiff_t>(head_count),
++                 static_cast<ptrdiff_t>(head_count), 1},
++                gate_dtype, runtime.device(), g->shared_from_this());
++            auto beta_step = infinilm::runtime::Tensor::strided_from_blob(
++                beta_base + offset_bytes(step * static_cast<ptrdiff_t>(head_count), gate_element),
++                {num_requests, 1, head_count},
++                {static_cast<ptrdiff_t>(steps) * static_cast<ptrdiff_t>(head_count),
++                 static_cast<ptrdiff_t>(head_count), 1},
++                gate_dtype, runtime.device(), beta->shared_from_this());
++            auto out_step = infinilm::runtime::Tensor::strided_from_blob(
++                out_base + offset_bytes(step * static_cast<ptrdiff_t>(value_row), data_element),
++                {num_requests, 1, local_num_value_heads_, value_head_dim_},
++                {static_cast<ptrdiff_t>(steps) * static_cast<ptrdiff_t>(value_row),
++                 static_cast<ptrdiff_t>(value_row), value_head_dim_, 1},
++                data_dtype, runtime.device(), delta_out->shared_from_this());
++            auto init_indices = step == 0 ? delta_initial_indices : row_view(step - 1);
++            auto final_indices = row_view(step);
++            infinilm::execution::submit<infini::ops::RecurrentGatedDeltaRule>(
++                runtime, infinilm::execution::RecordingPolicy::HostOnly,
++                infini::ops::RecurrentGatedDeltaRule::DefaultConfig(runtime.device().type()),
++                q_step, k_step, v_step, g_step, beta_step, ssm_state,
++                std::optional<infinilm::runtime::Tensor>{init_indices},
++                std::optional<infinilm::runtime::Tensor>{final_indices}, out_step,
++                std::optional<infinilm::runtime::Tensor>{}, true);
++        }
++        delta_out = delta_out->as_strided(
++            {seq_len, local_num_value_heads_, value_head_dim_},
++            {delta_out->stride(1), delta_out->stride(2), delta_out->stride(3)});
++    } else if (is_decode) {
+         auto ssm_state = forward_context.ssm_state_vec[layer_idx_];
+         auto q_delta = q->as_strided(
+             {seq_len, 1, local_num_key_heads_, key_head_dim_},
+--- a/csrc/pybind11/engine/engine.hpp
++++ b/csrc/pybind11/engine/engine.hpp
+@@ -193,6 +193,7 @@
+                          std::optional<infinilm::runtime::Tensor> slot_mapping,
+                          std::optional<infinilm::runtime::Tensor> mamba_init_state_indices,
+                          std::optional<infinilm::runtime::Tensor> mamba_final_state_indices,
++                         std::optional<infinilm::runtime::Tensor> mamba_snapshot_state_indices,
+                          std::optional<std::vector<infinilm::runtime::Tensor>> pixel_values,
+                          std::optional<std::vector<infinilm::runtime::Tensor>> image_bound,
+                          std::optional<std::vector<infinilm::runtime::Tensor>> pixel_position_ids,
+@@ -204,6 +205,7 @@
+                          std::optional<std::vector<size_t>> visual_token_ranges,
+                          std::optional<infinilm::runtime::Tensor> target_hidden_states,
+                          bool sample_all_positions,
++                         bool mtp_mode,
+                          py::kwargs kwargs) {
+                 InferEngine::Input input{
+                     std::move(input_ids),
+@@ -216,6 +218,7 @@
+                     std::move(slot_mapping),
+                     std::move(mamba_init_state_indices),
+                     std::move(mamba_final_state_indices),
++                    std::move(mamba_snapshot_state_indices),
+                     std::move(pixel_values),
+                     std::move(image_bound),
+                     std::move(pixel_position_ids),
+@@ -227,6 +230,7 @@
+                     std::move(visual_token_ranges),
+                     std::move(target_hidden_states),
+                     sample_all_positions,
++                    mtp_mode,
+                 };
+ 
+                 // Explicit defaults
+@@ -286,6 +290,7 @@
+             py::arg("slot_mapping") = std::nullopt,
+             py::arg("mamba_init_state_indices") = std::nullopt,
+             py::arg("mamba_final_state_indices") = std::nullopt,
++            py::arg("mamba_snapshot_state_indices") = std::nullopt,
+             py::arg("pixel_values") = std::nullopt,
+             py::arg("image_bound") = std::nullopt,
+             py::arg("pixel_position_ids") = std::nullopt,
+@@ -296,7 +301,8 @@
+             py::arg("image_req_ids") = std::nullopt,
+             py::arg("visual_token_ranges") = std::nullopt,
+             py::arg("target_hidden_states") = std::nullopt,
+-            py::arg("sample_all_positions") = false)
++            py::arg("sample_all_positions") = false,
++            py::arg("mtp_mode") = false)
+         .def_readwrite("input_ids", &InferEngine::Input::input_ids)
+         .def_readwrite("position_ids", &InferEngine::Input::position_ids)
+         .def_readwrite("past_sequence_lengths", &InferEngine::Input::past_sequence_lengths)
+@@ -307,6 +313,7 @@
+         .def_readwrite("slot_mapping", &InferEngine::Input::slot_mapping)
+         .def_readwrite("mamba_init_state_indices", &InferEngine::Input::mamba_init_state_indices)
+         .def_readwrite("mamba_final_state_indices", &InferEngine::Input::mamba_final_state_indices)
++        .def_readwrite("mamba_snapshot_state_indices", &InferEngine::Input::mamba_snapshot_state_indices)
+         .def_readwrite("pixel_values", &InferEngine::Input::pixel_values)
+         .def_readwrite("image_bound", &InferEngine::Input::image_bound)
+         .def_readwrite("pixel_position_ids", &InferEngine::Input::pixel_position_ids)
+@@ -318,6 +325,7 @@
+         .def_readwrite("visual_token_ranges", &InferEngine::Input::visual_token_ranges)
+         .def_readwrite("target_hidden_states", &InferEngine::Input::target_hidden_states)
+         .def_readwrite("sample_all_positions", &InferEngine::Input::sample_all_positions)
++        .def_readwrite("mtp_mode", &InferEngine::Input::mtp_mode)
+         .def_readwrite("temperature", &InferEngine::Input::temperature)
+         .def_readwrite("top_k", &InferEngine::Input::top_k)
+         .def_readwrite("top_p", &InferEngine::Input::top_p)
+--- a/python/infinilm/base_config.py
++++ b/python/infinilm/base_config.py
+@@ -61,6 +61,7 @@
+         self.model = self.args.model
+         self.draft_model = self.args.draft_model
+         self.num_draft_tokens = self.args.num_draft_tokens
++        self.use_mtp = self.args.use_mtp
+         self.device = self.args.device
+         self.tp = self.args.tp
+         self.pp = self.args.pp
+@@ -174,6 +175,11 @@
+             help="number of Eagle draft tokens to verify per target step",
+         )
+         self.parser.add_argument(
++            "--use-mtp",
++            action="store_true",
++            help="use the integrated multi-token-prediction head of the target checkpoint",
++        )
++        self.parser.add_argument(
+             "--device",
+             type=str,
+             default="auto",
+--- a/python/infinilm/config/engine_config.py
++++ b/python/infinilm/config/engine_config.py
+@@ -42,6 +42,7 @@
+     model_path: str
+     draft_model_path: Optional[str] = None
+     num_draft_tokens: int = 4
++    use_mtp: bool = False
+     device: str = "cuda"
+     dtype: str = "float16"
+     tensor_parallel_size: int = 1
+--- a/python/infinilm/infer_engine.py
++++ b/python/infinilm/infer_engine.py
+@@ -333,6 +333,7 @@
+         slot_mapping=None,
+         mamba_init_state_indices=None,
+         mamba_final_state_indices=None,
++        mamba_snapshot_state_indices=None,
+         pixel_values=None,
+         image_bound=None,
+         tgt_sizes=None,
+@@ -341,6 +342,7 @@
+         visual_token_ranges=None,
+         target_hidden_states=None,
+         sample_all_positions=False,
++        mtp_mode=False,
+         temperature=None,
+         top_k=None,
+         top_p=None,
+@@ -363,6 +365,7 @@
+         slot_mapping = unwrap_tensor(slot_mapping)
+         mamba_init_state_indices = unwrap_tensor(mamba_init_state_indices)
+         mamba_final_state_indices = unwrap_tensor(mamba_final_state_indices)
++        mamba_snapshot_state_indices = unwrap_tensor(mamba_snapshot_state_indices)
+         target_hidden_states = unwrap_tensor(target_hidden_states)
+ 
+         def convert_tensor_list(tensor_list_):
+@@ -397,6 +400,7 @@
+             slot_mapping=slot_mapping,
+             mamba_init_state_indices=mamba_init_state_indices,
+             mamba_final_state_indices=mamba_final_state_indices,
++            mamba_snapshot_state_indices=mamba_snapshot_state_indices,
+             pixel_values=pixel_values,
+             image_bound=image_bound,
+             pixel_position_ids=pixel_position_ids,
+@@ -408,6 +412,7 @@
+             visual_token_ranges=visual_token_ranges,
+             target_hidden_states=target_hidden_states,
+             sample_all_positions=sample_all_positions,
++            mtp_mode=mtp_mode,
+             temperature=temperature,
+             top_k=top_k,
+             top_p=top_p,
+@@ -432,6 +437,7 @@
+         slot_mapping=None,
+         mamba_init_state_indices=None,
+         mamba_final_state_indices=None,
++        mamba_snapshot_state_indices=None,
+         pixel_values=None,
+         image_bound=None,
+         tgt_sizes=None,
+@@ -439,6 +445,7 @@
+         image_req_ids=None,
+         visual_token_ranges=None,
+         target_hidden_states=None,
++        mtp_mode=False,
+         temperature=None,
+         top_k=None,
+         top_p=None,
+@@ -478,6 +485,11 @@
+                 if mamba_final_state_indices is not None
+                 else None
+             )
++            mamba_snapshot_state_indices = (
++                mamba_snapshot_state_indices._underlying
++                if mamba_snapshot_state_indices is not None
++                else None
++            )
+ 
+             def convert_tensor_list(tensor_list_):
+                 if tensor_list_ is None:
+@@ -510,6 +522,7 @@
+                         slot_mapping=slot_mapping,
+                         mamba_init_state_indices=mamba_init_state_indices,
+                         mamba_final_state_indices=mamba_final_state_indices,
++                        mamba_snapshot_state_indices=mamba_snapshot_state_indices,
+                         pixel_values=pixel_values,
+                         image_bound=image_bound,
+                         pixel_position_ids=pixel_position_ids,
+@@ -520,6 +533,7 @@
+                         image_req_ids=image_req_ids,
+                         visual_token_ranges=visual_token_ranges,
+                         target_hidden_states=target_hidden_states,
++                        mtp_mode=mtp_mode,
+                         temperature=temperature,
+                         top_k=top_k,
+                         top_p=top_p,
+@@ -548,6 +562,9 @@
+         cu_seqlens=None,
+         block_tables=None,
+         slot_mapping=None,
++        mamba_init_state_indices=None,
++        mamba_final_state_indices=None,
++        mamba_snapshot_state_indices=None,
+         pixel_values=None,
+         image_bound=None,
+         tgt_sizes=None,
+@@ -555,6 +572,7 @@
+         visual_token_ranges=None,
+         target_hidden_states=None,
+         sample_all_positions=True,
++        mtp_mode=False,
+         temperature=None,
+         top_k=None,
+         top_p=None,
+@@ -571,6 +589,9 @@
+                     cu_seqlens=cu_seqlens,
+                     block_tables=block_tables,
+                     slot_mapping=slot_mapping,
++                    mamba_init_state_indices=mamba_init_state_indices,
++                    mamba_final_state_indices=mamba_final_state_indices,
++                    mamba_snapshot_state_indices=mamba_snapshot_state_indices,
+                     pixel_values=pixel_values,
+                     image_bound=image_bound,
+                     pixel_position_ids=pixel_position_ids,
+@@ -581,6 +602,7 @@
+                     visual_token_ranges=visual_token_ranges,
+                     target_hidden_states=target_hidden_states,
+                     sample_all_positions=sample_all_positions,
++                    mtp_mode=mtp_mode,
+                     temperature=temperature,
+                     top_k=top_k,
+                     top_p=top_p,
+--- a/python/infinilm/llm/cache_manager.py
++++ b/python/infinilm/llm/cache_manager.py
+@@ -207,7 +207,7 @@
+         if start_num_tokens <= 0:
+             raise ValueError("start_num_tokens must be greater than 0")
+         expected_blocks = (start_num_tokens + self.block_size - 2) // self.block_size
+-        if len(block_table) != expected_blocks:
++        if len(block_table) < expected_blocks:
+             raise ValueError(
+                 "start_num_tokens must immediately follow the allocated logical length"
+             )
+--- a/python/infinilm/llm/llm.py
++++ b/python/infinilm/llm/llm.py
+@@ -623,6 +623,7 @@
+         model_path: str,
+         draft_model_path: Optional[str] = None,
+         num_draft_tokens: int = 4,
++        use_mtp: bool = False,
+         device: str = "cuda",
+         dtype: str = "float16",
+         tensor_parallel_size: int = 1,
+@@ -678,6 +679,7 @@
+             model_path=model_path,
+             draft_model_path=draft_model_path,
+             num_draft_tokens=num_draft_tokens,
++            use_mtp=use_mtp,
+             device=device,
+             dtype=dtype,
+             tensor_parallel_size=tensor_parallel_size,
+@@ -854,6 +856,7 @@
+         model_path: str,
+         draft_model_path: Optional[str] = None,
+         num_draft_tokens: int = 4,
++        use_mtp: bool = False,
+         device: str = "cuda",
+         dtype: str = "float16",
+         tensor_parallel_size: int = 1,
+@@ -914,6 +917,7 @@
+             model_path=model_path,
+             draft_model_path=draft_model_path,
+             num_draft_tokens=num_draft_tokens,
++            use_mtp=use_mtp,
+             device=device,
+             dtype=dtype,
+             tensor_parallel_size=tensor_parallel_size,
+--- a/python/infinilm/llm/model_runner/model_runner.py
++++ b/python/infinilm/llm/model_runner/model_runner.py
+@@ -124,9 +124,9 @@
+             )
+ 
+         self.speculative_runner = None
+-        if config.draft_model_path is not None:
++        if config.draft_model_path is not None or config.use_mtp:
+             self.speculative_runner = SpeculativeRunner(
+-                config, self.model_engine, self.device
++                config, self.model_engine, self.device, use_mtp=config.use_mtp
+             )
+ 
+         self.processor = (
+--- a/python/infinilm/llm/model_runner/speculative_runner.py
++++ b/python/infinilm/llm/model_runner/speculative_runner.py
+@@ -1,3 +1,7 @@
++import logging
++import os
++import time
++
+ from infinilm.cache.cache import StaticKVCacheConfig
+ from infinilm.distributed import DistConfig
+ from infinilm.infer_engine import InferEngine
+@@ -5,15 +9,42 @@
+ 
+ from ... import _core as infinicore
+ 
++logger = logging.getLogger(__name__)
++
+ 
+ class SpeculativeRunner:
+-    def __init__(self, config, target_model_engine, device):
++    def __init__(self, config, target_model_engine, device, use_mtp=False):
+         self.config = config
+         self.target_model_engine = target_model_engine
+-        self.num_draft_tokens = config.num_draft_tokens
++        self.num_draft_tokens = int(config.num_draft_tokens)
+         self.draft_max_batch_size = config.max_batch_size
+         self.eagle_accept_count = 0
+         self.eagle_total_count = 0
++        self.use_mtp = bool(use_mtp or getattr(config, "use_mtp", False))
++        self.mtp_calls = 0
++        self.mtp_steps = 0
++        self.mtp_proposed = 0
++        self.mtp_accepted = 0
++        self.mtp_emitted = 0
++        self.mtp_hidden_mode = os.environ.get("INFINILM_MTP_HIDDEN_MODE", "mtp")
++        self.mtp_trace = os.environ.get("INFINILM_MTP_TRACE", "") not in ("", "0")
++
++        if self.use_mtp:
++            if self.num_draft_tokens < 2:
++                self.num_draft_tokens = 2
++            self.mtp_pending = {}
++            if target_model_engine.model_type != "qwen3_5":
++                raise RuntimeError(
++                    "--use-mtp currently supports qwen3_5 checkpoints, "
++                    f"got model_type={target_model_engine.model_type}"
++                )
++            self.draft_model_engine = None
++            logger.info(
++                "Using integrated MTP head: num_draft_tokens=%d hidden_mode=%s",
++                self.num_draft_tokens,
++                self.mtp_hidden_mode,
++            )
++            return
+ 
+         draft_cache_config = StaticKVCacheConfig(
+             max_batch_size=config.max_batch_size, max_cache_len=config.max_cache_len
+@@ -45,6 +76,492 @@
+         if cache_ops is None:
+             sampled_tokens = self.target_model_engine.forward(**model_input)
+             return sampled_tokens.to_numpy().tolist()
++        if self.use_mtp:
++            return self._forward_mtp(scheduler_output, model_input)
++        return self._forward_eagle(scheduler_output, model_input)
++
++    # ------------------------------------------------------------------
++    # Integrated MTP path (pipelined target verification)
++    # ------------------------------------------------------------------
++    def _position_id_tensor(self, positions):
++        axes = int(getattr(self.target_model_engine, "position_id_axes", 1))
++        if axes <= 1:
++            return infinicore.from_list(list(positions), dtype=infinicore.int64)
++        return infinicore.from_list(
++            [list(positions) for _ in range(axes)], dtype=infinicore.int64
++        )
++
++    def _prune_pending(self, scheduler_output):
++        cache_ops = getattr(scheduler_output, "speculative_cache_ops", None)
++        scheduler = getattr(cache_ops, "_scheduler", None)
++        active = getattr(scheduler, "_active_requests", None)
++        if active is None:
++            return
++        for request_id in list(self.mtp_pending):
++            if request_id not in active:
++                del self.mtp_pending[request_id]
++
++    def _forward_mtp(self, scheduler_output, model_input):
++        self._prune_pending(scheduler_output)
++        if getattr(scheduler_output, "is_prefill", False):
++            return self._forward_mtp_prefill(scheduler_output, model_input)
++        requests = scheduler_output.scheduled_requests
++        if not requests:
++            return []
++        if any(req.request_id not in self.mtp_pending for req in requests):
++            logger.warning(
++                "MTP pipeline state missing for decode batch; "
++                "falling back to plain target decode for this batch"
++            )
++            for req in requests:
++                self.mtp_pending.pop(req.request_id, None)
++            base_input = dict(model_input)
++            base_input["sample_all_positions"] = False
++            output = self.target_model_engine.forward_raw(**base_input)
++            tokens = [
++                int(token) for token in output["output_ids"].to_numpy().tolist()
++            ]
++            if len(tokens) != len(requests):
++                raise RuntimeError(
++                    "fallback target output count does not match the batch"
++                )
++            return [[token] for token in tokens]
++        return self._forward_mtp_decode(scheduler_output, model_input)
++
++    def _forward_mtp_prefill(self, scheduler_output, model_input):
++        requests = scheduler_output.scheduled_requests
++        if not requests:
++            return []
++        trace_times = {}
++        t0 = time.perf_counter()
++        base_input = dict(model_input)
++        base_input["sample_all_positions"] = False
++        base_output = self.target_model_engine.forward_raw(**base_input)
++        trace_times["prefill"] = time.perf_counter() - t0
++        target_tokens = [
++            int(token) for token in base_output["output_ids"].to_numpy().tolist()
++        ]
++        if len(target_tokens) != len(requests):
++            raise RuntimeError(
++                "target prefill output count does not match the scheduled batch"
++            )
++        base_hidden = base_output["hidden_states"]
++        if self.mtp_trace:
++            logger.info(
++                "MTP prefill base done tokens=%d elapsed=%.4f",
++                base_hidden.shape[1],
++                trace_times["prefill"],
++            )
++        base_hidden_cpu = base_hidden.to("cpu")
++        input_offsets = [
++            int(value) for value in model_input["input_offsets"].to_numpy().tolist()
++        ]
++        input_ids_rows = model_input["input_ids"].to_numpy().tolist()
++        flat_tokens = [int(token) for row in input_ids_rows for token in row]
++        shifted_tokens = []
++        last_input_indices = []
++        for req_idx in range(len(requests)):
++            start, end = input_offsets[req_idx], input_offsets[req_idx + 1]
++            segment = flat_tokens[start:end]
++            if not segment:
++                raise RuntimeError("scheduled request has an empty prefill input")
++            last_input_indices.append(end - 1)
++            shifted_tokens.extend(segment[1:])
++            shifted_tokens.append(target_tokens[req_idx])
++
++        t_mtp = time.perf_counter()
++        mtp_output = self.target_model_engine.forward_raw(
++            input_ids=infinicore.from_list([shifted_tokens], dtype=infinicore.int64),
++            position_ids=model_input["position_ids"],
++            past_kv_lengths=model_input["past_kv_lengths"],
++            total_kv_lengths=model_input["total_kv_lengths"],
++            input_offsets=model_input["input_offsets"],
++            cu_seqlens=model_input["cu_seqlens"],
++            block_tables=model_input["block_tables"],
++            slot_mapping=model_input["slot_mapping"],
++            target_hidden_states=base_hidden_cpu,
++            sample_all_positions=False,
++            mtp_mode=True,
++            temperature=1.0,
++            top_k=1,
++            top_p=1.0,
++        )
++        trace_times["mtp_first"] = time.perf_counter() - t_mtp
++        first_drafts = [
++            int(token) for token in mtp_output["output_ids"].to_numpy().tolist()
++        ]
++        if len(first_drafts) != len(requests):
++            raise RuntimeError(
++                "MTP prefill output count does not match the scheduled batch"
++            )
++        first_hidden = mtp_output["hidden_states"]
++        for req_idx, req in enumerate(requests):
++            last_idx = last_input_indices[req_idx]
++            self.mtp_pending[req.request_id] = {
++                "first_draft": first_drafts[req_idx],
++                "base_last_hidden": base_hidden.narrow(1, last_idx, 1).to("cpu"),
++                "first_mtp_hidden": first_hidden.narrow(1, last_idx, 1).to("cpu"),
++            }
++        if self.mtp_trace:
++            logger.info(
++                "MTP prefill batch=%d tokens=%d times=%s",
++                len(requests),
++                len(flat_tokens),
++                " ".join(
++                    f"{key}={value:.4f}"
++                    for key, value in trace_times.items()
++                ),
++            )
++        return [[target_tokens[req_idx]] for req_idx in range(len(requests))]
++
++    def _forward_mtp_decode(self, scheduler_output, model_input):
++        call_started = time.perf_counter()
++        requests = scheduler_output.scheduled_requests
++        if not requests:
++            return []
++        num_requests = len(requests)
++        num_draft_tokens = self.num_draft_tokens
++        trace_times = {}
++        input_offsets = [
++            int(value) for value in model_input["input_offsets"].to_numpy().tolist()
++        ]
++        input_ids_rows = model_input["input_ids"].to_numpy().tolist()
++        flat_tokens = [int(token) for row in input_ids_rows for token in row]
++        jobs = []
++        for req_idx, req in enumerate(requests):
++            start, end = input_offsets[req_idx], input_offsets[req_idx + 1]
++            segment = flat_tokens[start:end]
++            if len(segment) != 1:
++                raise RuntimeError("MTP decode expects one input token per request")
++            pending = self.mtp_pending[req.request_id]
++            base_len = req.get_total_length() - 1
++            draft_tokens = [int(segment[0]), int(pending["first_draft"])] + [0] * (
++                num_draft_tokens - 2
++            )
++            jobs.append(
++                {
++                    "req_idx": req_idx,
++                    "req": req,
++                    "base_len": base_len,
++                    "draft_tokens": draft_tokens,
++                    "base_last_hidden": pending["base_last_hidden"],
++                    "first_mtp_hidden": pending["first_mtp_hidden"],
++                }
++            )
++
++        cache_ops = scheduler_output.speculative_cache_ops
++        outcomes = [[] for _ in requests]
++        proposed_call = 0
++        accepted_call = 0
++        emitted_call = 0
++        match_patterns = []
++        refresh_jobs = []
++        t_draft = time.perf_counter()
++        recursive_steps = num_draft_tokens - 2
++        with cache_ops.verify_batch(jobs) as reservation:
++            current_tokens = {
++                job["req_idx"]: job["draft_tokens"][1] for job in jobs
++            }
++            current_hiddens = {}
++            for job in jobs:
++                current_hiddens[job["req_idx"]] = (
++                    job["first_mtp_hidden"]
++                    if self.mtp_hidden_mode == "mtp"
++                    else job["base_last_hidden"]
++                )
++            for step in range(recursive_steps):
++                positions = [job["base_len"] + step for job in jobs]
++                active_tokens = [
++                    int(current_tokens[job["req_idx"]]) for job in jobs
++                ]
++                hidden_inputs = []
++                for job in jobs:
++                    if self.mtp_hidden_mode == "target":
++                        hidden_inputs.append(job["base_last_hidden"])
++                    else:
++                        hidden_inputs.append(current_hiddens[job["req_idx"]])
++                hidden_input = (
++                    hidden_inputs[0]
++                    if num_requests == 1
++                    else infinicore.cat(hidden_inputs, dim=1)
++                )
++                max_table_len = max(
++                    len(job["block_table"]) for job in jobs
++                )
++                block_tables = [
++                    job["block_table"]
++                    + [-1] * (max_table_len - len(job["block_table"]))
++                    for job in jobs
++                ]
++                slots = [
++                    int(job["slot_mapping"][step]) for job in jobs
++                ]
++                past_lens = list(positions)
++                total_lens = [position + 1 for position in positions]
++                cu_seqlens = [0]
++                for total in total_lens:
++                    cu_seqlens.append(cu_seqlens[-1] + total)
++                draft_output = self.target_model_engine.forward_raw(
++                    input_ids=infinicore.from_list(
++                        [active_tokens], dtype=infinicore.int64
++                    ),
++                    position_ids=self._position_id_tensor(positions),
++                    past_kv_lengths=infinicore.from_list(
++                        past_lens, dtype=infinicore.int32
++                    ),
++                    total_kv_lengths=infinicore.from_list(
++                        total_lens, dtype=infinicore.int32
++                    ),
++                    input_offsets=infinicore.from_list(
++                        list(range(num_requests + 1)), dtype=infinicore.int32
++                    ),
++                    cu_seqlens=infinicore.from_list(
++                        cu_seqlens, dtype=infinicore.int32
++                    ),
++                    block_tables=infinicore.from_list(
++                        block_tables, dtype=infinicore.int32
++                    ),
++                    slot_mapping=infinicore.from_list(slots, dtype=infinicore.int64),
++                    target_hidden_states=hidden_input,
++                    sample_all_positions=False,
++                    mtp_mode=True,
++                    temperature=1.0,
++                    top_k=1,
++                    top_p=1.0,
++                )
++                tokens_out = [
++                    int(token)
++                    for token in draft_output["output_ids"].to_numpy().tolist()
++                ]
++                if len(tokens_out) != num_requests:
++                    raise RuntimeError(
++                        "MTP recursive draft output count mismatch"
++                    )
++                hidden_out = draft_output["hidden_states"]
++                for idx, job in enumerate(jobs):
++                    token = tokens_out[idx]
++                    job["draft_tokens"][step + 2] = token
++                    current_tokens[job["req_idx"]] = token
++                    current_hiddens[job["req_idx"]] = hidden_out.narrow(
++                        1, idx, 1
++                    ).to("cpu")
++            trace_times["draft"] = time.perf_counter() - t_draft
++
++            verify_input = self._build_paged_verify_batch_input(
++                jobs,
++                position_axes=int(
++                    getattr(self.target_model_engine, "position_id_axes", 1)
++                ),
++            )
++            t_verify = time.perf_counter()
++            reservation.mark_submitted()
++            verify_output = self.target_model_engine.forward_raw(**verify_input)
++            reservation.mark_completed()
++            trace_times["verify"] = time.perf_counter() - t_verify
++            verify_tokens = [
++                int(token)
++                for token in verify_output["output_ids"].to_numpy().tolist()
++            ]
++            expected_count = sum(len(job["draft_tokens"]) for job in jobs)
++            if len(verify_tokens) != expected_count:
++                raise RuntimeError(
++                    "verification output count does not match the batch"
++                )
++            keep_lengths = []
++            offset = 0
++            for job in jobs:
++                req = job["req"]
++                draft_tokens = job["draft_tokens"]
++                count = len(draft_tokens)
++                segment = verify_tokens[offset : offset + count]
++                segment_offset = offset
++                offset += count
++                match_flags = [
++                    segment[index] == draft_tokens[index + 1]
++                    for index in range(count - 1)
++                ]
++                match_patterns.append(
++                    "".join("1" if flag else "0" for flag in match_flags)
++                )
++                accepted_drafts = 0
++                for flag in match_flags:
++                    if not flag:
++                        break
++                    accepted_drafts += 1
++                correction = segment[accepted_drafts]
++                accepted_tokens = accepted_drafts + 1
++                full_output = (
++                    list(draft_tokens[1 : 1 + accepted_drafts]) + [correction]
++                )
++                keep_lengths.append(job["base_len"] + accepted_tokens)
++                proposed_call += count - 1
++                accepted_call += accepted_drafts
++
++                output_tokens = list(full_output)
++                finished = False
++                max_tokens = req.sampling_params.max_tokens
++                remaining = (
++                    None
++                    if max_tokens is None
++                    else max_tokens - req.get_num_generated_tokens()
++                )
++                if remaining is not None:
++                    if remaining <= 0:
++                        output_tokens = []
++                        finished = True
++                    elif len(output_tokens) >= remaining:
++                        output_tokens = output_tokens[:remaining]
++                        finished = True
++                if not req.sampling_params.ignore_eos:
++                    for token_index, token in enumerate(output_tokens):
++                        if token in req.eos_token_ids:
++                            output_tokens = output_tokens[: token_index + 1]
++                            finished = True
++                            break
++                outcomes[job["req_idx"]] = output_tokens
++                emitted_call += len(output_tokens)
++                if req.is_aborted():
++                    self.mtp_pending.pop(req.request_id, None)
++                elif finished:
++                    self.mtp_pending.pop(req.request_id, None)
++                else:
++                    refresh_jobs.append(
++                        {
++                            "req": req,
++                            "base_len": job["base_len"],
++                            "accepted_tokens": accepted_tokens,
++                            "tokens": full_output,
++                            "slots": list(job["slot_mapping"][:accepted_tokens]),
++                            "segment_offset": segment_offset,
++                        }
++                    )
++            reservation.commit(
++                keep_lengths, adopt_mamba=[True] * len(jobs)
++            )
++
++        if refresh_jobs:
++            t_copy = time.perf_counter()
++            verify_hidden = verify_output["hidden_states"]
++            for job in refresh_jobs:
++                count = job["accepted_tokens"]
++                job["hidden"] = verify_hidden.narrow(
++                    1, job["segment_offset"], count
++                ).to("cpu")
++            trace_times["hidden_copy"] = time.perf_counter() - t_copy
++            t_refresh = time.perf_counter()
++            self._refresh_mtp_state(refresh_jobs)
++            trace_times["refresh"] = time.perf_counter() - t_refresh
++
++        trace_times["total"] = time.perf_counter() - call_started
++        self.mtp_calls += 1
++        self.mtp_steps += num_requests
++        self.mtp_proposed += proposed_call
++        self.mtp_accepted += accepted_call
++        self.mtp_emitted += emitted_call
++        if self.mtp_trace:
++            logger.info(
++                "MTP call batch=%d proposed=%d accepted=%d emitted=%d "
++                "matches=%s times=%s",
++                num_requests,
++                proposed_call,
++                accepted_call,
++                emitted_call,
++                ",".join(match_patterns),
++                " ".join(
++                    f"{key}={value:.4f}"
++                    if isinstance(value, float)
++                    else f"{key}={value}"
++                    for key, value in trace_times.items()
++                ),
++            )
++        elif self.mtp_calls % 25 == 0:
++            rate = (
++                self.mtp_accepted / self.mtp_proposed
++                if self.mtp_proposed
++                else 0.0
++            )
++            logger.info(
++                "MTP stats calls=%d requests=%d accept_rate=%.3f "
++                "emitted_per_request=%.2f",
++                self.mtp_calls,
++                self.mtp_steps,
++                rate,
++                self.mtp_emitted / max(self.mtp_steps, 1),
++            )
++        return outcomes
++
++    def _refresh_mtp_state(self, refresh_jobs):
++        tokens = []
++        positions = []
++        hidden_segments = []
++        slots = []
++        past_lens = []
++        total_lens = []
++        input_offsets = [0]
++        cu_seqlens = [0]
++        max_table_len = max(len(job["req"].block_table) for job in refresh_jobs)
++        block_tables = []
++        for job in refresh_jobs:
++            count = job["accepted_tokens"]
++            base_len = job["base_len"]
++            tokens.extend(job["tokens"])
++            positions.extend(range(base_len, base_len + count))
++            hidden_segments.append(job["hidden"])
++            slots.extend(job["slots"])
++            past_lens.append(base_len)
++            total_lens.append(base_len + count)
++            input_offsets.append(input_offsets[-1] + count)
++            cu_seqlens.append(cu_seqlens[-1] + base_len + count)
++            table = list(job["req"].block_table)
++            block_tables.append(table + [-1] * (max_table_len - len(table)))
++        hidden = (
++            hidden_segments[0]
++            if len(hidden_segments) == 1
++            else infinicore.cat(hidden_segments, dim=1)
++        )
++        output = self.target_model_engine.forward_raw(
++            input_ids=infinicore.from_list([tokens], dtype=infinicore.int64),
++            position_ids=self._position_id_tensor(positions),
++            past_kv_lengths=infinicore.from_list(past_lens, dtype=infinicore.int32),
++            total_kv_lengths=infinicore.from_list(total_lens, dtype=infinicore.int32),
++            input_offsets=infinicore.from_list(input_offsets, dtype=infinicore.int32),
++            cu_seqlens=infinicore.from_list(cu_seqlens, dtype=infinicore.int32),
++            block_tables=infinicore.from_list(block_tables, dtype=infinicore.int32),
++            slot_mapping=infinicore.from_list(slots, dtype=infinicore.int64),
++            target_hidden_states=hidden,
++            sample_all_positions=False,
++            mtp_mode=True,
++            temperature=1.0,
++            top_k=1,
++            top_p=1.0,
++        )
++        first_drafts = [
++            int(token) for token in output["output_ids"].to_numpy().tolist()
++        ]
++        if len(first_drafts) != len(refresh_jobs):
++            raise RuntimeError("MTP refresh output count mismatch")
++        mtp_hidden = output["hidden_states"]
++        for idx, job in enumerate(refresh_jobs):
++            count = job["accepted_tokens"]
++            last_hidden = job["hidden"].narrow(1, count - 1, 1)
++            if not last_hidden.is_contiguous():
++                last_hidden = last_hidden.contiguous()
++            last_index = input_offsets[idx + 1] - 1
++            first_hidden = mtp_hidden.narrow(1, last_index, 1).to("cpu")
++            self.mtp_pending[job["req"].request_id] = {
++                "first_draft": first_drafts[idx],
++                "base_last_hidden": last_hidden,
++                "first_mtp_hidden": first_hidden,
++            }
++
++    # ------------------------------------------------------------------
++    # Eagle draft-model path
++    # ------------------------------------------------------------------
++    def _forward_eagle(self, scheduler_output, model_input):
++        cache_ops = getattr(scheduler_output, "speculative_cache_ops", None)
++        if cache_ops is None:
++            sampled_tokens = self.target_model_engine.forward(**model_input)
++            return sampled_tokens.to_numpy().tolist()
+ 
+         requests = scheduler_output.scheduled_requests
+         if not requests:
+@@ -263,7 +780,9 @@
+ 
+         return draft_tokens_by_job
+ 
+-    def _build_paged_verify_batch_input(self, candidates: list[dict]) -> dict:
++    def _build_paged_verify_batch_input(
++        self, candidates: list[dict], position_axes: int = 1
++    ) -> dict:
+         tokens = []
+         position_ids = []
+         past_lens = []
+@@ -272,6 +791,9 @@
+         cu_seqlens = [0]
+         slot_mapping = []
+         block_tables = []
++        mamba_init_indices = []
++        mamba_final_indices = []
++        has_mamba_scratch = True
+         max_block_table_len = max(
+             len(candidate["block_table"]) for candidate in candidates
+         )
+@@ -296,10 +818,27 @@
+                 candidate["block_table"]
+                 + [-1] * (max_block_table_len - len(candidate["block_table"]))
+             )
++            req = candidate["req"]
++            scratch = candidate.get("mamba_scratch_index")
++            if req.mamba_cache_index is None or scratch is None:
++                has_mamba_scratch = False
++            else:
++                mamba_init_indices.append(req.mamba_cache_index)
++                mamba_final_indices.append(scratch)
++
++        if position_axes > 1:
++            position_tensor = infinicore.from_list(
++                [position_ids for _ in range(position_axes)],
++                dtype=infinicore.int64,
++            )
++        else:
++            position_tensor = infinicore.from_list(
++                position_ids, dtype=infinicore.int64
++            )
+ 
+-        return {
++        inputs = {
+             "input_ids": infinicore.from_list([tokens], dtype=infinicore.int64),
+-            "position_ids": infinicore.from_list(position_ids, dtype=infinicore.int64),
++            "position_ids": position_tensor,
+             "past_kv_lengths": infinicore.from_list(past_lens, dtype=infinicore.int32),
+             "total_kv_lengths": infinicore.from_list(seq_lens, dtype=infinicore.int32),
+             "input_offsets": infinicore.from_list(
+@@ -313,3 +852,54 @@
+             "top_p": 1.0,
+             "sample_all_positions": sample_all_positions,
+         }
++        snapshot_rows = [
++            candidate.get("mamba_snapshot_rows") for candidate in candidates
++        ]
++        if candidates and all(
++            rows is not None
++            and len(rows) == len(candidate["draft_tokens"])
++            for rows, candidate in zip(snapshot_rows, candidates)
++        ) and all(
++            candidate["req"].mamba_cache_index is not None
++            for candidate in candidates
++        ):
++            steps = len(candidates[0]["draft_tokens"])
++            if any(
++                len(candidate["draft_tokens"]) != steps
++                for candidate in candidates
++            ):
++                raise RuntimeError(
++                    "snapshot verification requires a uniform token count per request"
++                )
++            snapshot_matrix = [
++                [
++                    int(snapshot_rows[req_idx][step])
++                    for req_idx in range(len(candidates))
++                ]
++                for step in range(steps)
++            ]
++            inputs["mamba_init_state_indices"] = infinicore.from_list(
++                [
++                    int(candidate["req"].mamba_cache_index)
++                    for candidate in candidates
++                ],
++                dtype=infinicore.int32,
++            )
++            inputs["mamba_final_state_indices"] = infinicore.from_list(
++                [
++                    int(snapshot_rows[req_idx][steps - 1])
++                    for req_idx in range(len(candidates))
++                ],
++                dtype=infinicore.int32,
++            )
++            inputs["mamba_snapshot_state_indices"] = infinicore.from_list(
++                snapshot_matrix, dtype=infinicore.int32
++            )
++        elif has_mamba_scratch and candidates:
++            inputs["mamba_init_state_indices"] = infinicore.from_list(
++                mamba_init_indices, dtype=infinicore.int32
++            )
++            inputs["mamba_final_state_indices"] = infinicore.from_list(
++                mamba_final_indices, dtype=infinicore.int32
++            )
++        return inputs
+--- a/python/infinilm/llm/scheduler.py
++++ b/python/infinilm/llm/scheduler.py
+@@ -23,6 +23,7 @@
+     def __init__(self, ops):
+         self.ops = ops
+         self.rows = []  # (request, base length, original table, provisional table, draft count)
++        self.mamba_rows = []  # (request, original row, snapshot rows)
+         self.submitted = False
+         self.completed = False
+ 
+@@ -45,7 +46,7 @@
+             raise RuntimeError("verification has no unfinished submitted reservation")
+         self.completed = True
+ 
+-    def commit(self, keep_lengths):
++    def commit(self, keep_lengths, adopt_mamba=None):
+         self._assert_active()
+         if not self.completed:
+             raise RuntimeError("verification must complete before cache publication")
+@@ -54,13 +55,22 @@
+         for (_, base, _, _, count), length in zip(self.rows, keep_lengths):
+             if type(length) is not int or not base <= length <= base + count:
+                 raise ValueError("accepted length exceeds its verification reservation")
++        if adopt_mamba is None:
++            adopt_mamba = [True] * len(self.rows)
++        if len(adopt_mamba) != len(self.rows) or any(
++            type(flag) is not bool for flag in adopt_mamba
++        ):
++            raise ValueError("one boolean mamba adoption flag is required per verification row")
++        if self.mamba_rows and len(self.mamba_rows) != len(self.rows):
++            raise RuntimeError("verification mamba rows do not match verification rows")
+         with ExitStack() as locks:
+             for req, _, _, _, _ in self.rows:
+                 locks.enter_context(req._terminal_lock)
+             for req, base, original, _, _ in self.rows:
++                req_total = req.get_total_length()
+                 if (
+                     self.ops._scheduler._active_requests.get(req.request_id) is not req
+-                    or req.get_total_length() != base
++                    or req_total not in (base, base + 1)
+                     or tuple(req.block_table) != original
+                 ):
+                     raise RuntimeError(
+@@ -77,6 +87,26 @@
+                 req.block_table = table
+                 req.num_blocks = len(table)
+                 req.slot_mapping = []
++            if self.mamba_rows:
++                manager = self.ops._scheduler.mamba_cache_manager
++                for (req, base, _, _, _), length, (_, original_row, snapshot_rows), flag in zip(
++                    self.rows, lengths, self.mamba_rows, adopt_mamba
++                ):
++                    if original_row is None:
++                        continue
++                    snapshot_rows = list(snapshot_rows or [])
++                    accepted_count = length - base
++                    adopt_row = None
++                    if flag and not req.is_aborted() and accepted_count >= 1:
++                        adopt_row = snapshot_rows[accepted_count - 1]
++                    if adopt_row is not None:
++                        if original_row != adopt_row:
++                            manager.free(original_row)
++                        req.mamba_cache_index = adopt_row
++                    for row in snapshot_rows:
++                        if row != adopt_row:
++                            manager.free(row)
++                self.mamba_rows = []
+             self.ops._pending = None
+ 
+ 
+@@ -102,19 +132,22 @@
+             raise ValueError("verification batch repeats a request")
+         for candidate in candidates:
+             req = candidate["req"]
++            req_total = req.get_total_length()
++            base = candidate["base_len"]
+             if (
+                 self._scheduler._active_requests.get(req.request_id) is not req
+                 or req._paged_completion_state != "active"
+-                or candidate["base_len"] != req.get_total_length()
++                or req_total not in (base, base + 1)
+             ):
+                 raise RuntimeError(
+                     "verification requires current Scheduler request ownership"
+                 )
+             self._cache_manager._validate_truncate_blocks(
+-                req.block_table, candidate["base_len"]
++                req.block_table, base
+             )
+         batch = _SpeculativeCacheReservation(self)
+         self._pending = batch
++        mamba_manager = getattr(self._scheduler, "mamba_cache_manager", None)
+         try:
+             for candidate in candidates:
+                 req, base = candidate["req"], candidate["base_len"]
+@@ -126,14 +159,35 @@
+                 batch.rows.append((req, base, original, tuple(table), count))
+                 candidate["block_table"] = table
+                 candidate["slot_mapping"] = slots
++                original_row = req.mamba_cache_index
++                snapshot_rows = []
++                if mamba_manager is not None and original_row is not None:
++                    batch.mamba_rows.append((req, original_row, snapshot_rows))
++                    for _ in range(count):
++                        row = mamba_manager.allocate()
++                        if row is None:
++                            raise RuntimeError(
++                                "no free mamba scratch row for speculative verification"
++                            )
++                        snapshot_rows.append(row)
++                candidate["mamba_snapshot_rows"] = snapshot_rows
++                candidate["mamba_scratch_index"] = (
++                    snapshot_rows[-1] if snapshot_rows else None
++                )
+             slots = [slot for row in candidates for slot in row["slot_mapping"]]
+             if len(slots) != len(set(slots)):
+                 raise RuntimeError("verification batch overlaps writable cache slots")
+             batch.rows = tuple(batch.rows)
++            batch.mamba_rows = tuple(batch.mamba_rows)
+             yield batch
+             if self._pending is batch:
+                 raise RuntimeError("verification batch exited without a commit")
+         finally:
++            if batch.mamba_rows and mamba_manager is not None:
++                for _, _, snapshot_rows in batch.mamba_rows:
++                    for row in snapshot_rows or []:
++                        mamba_manager.free(row)
++                batch.mamba_rows = []
+             if self._pending is batch:
+                 if batch.submitted and not batch.completed:
+                     # Native failure is not proof of stream/collective quiescence.
+--- a/python/infinilm/modeling_utils.py
++++ b/python/infinilm/modeling_utils.py
+@@ -907,7 +907,6 @@
+ # Model type → remap function mapping
+ def _remap_qwen3_5(state_dict, config, *, defer_tie=False):
+     """Apply Qwen3.5-specific load-time weight fixes."""
+-    state_dict = drop_keys(state_dict, ["mtp."])
+     llm_config = config["text_config"]
+     key_dim = llm_config["linear_key_head_dim"] * llm_config["linear_num_key_heads"]
+ 
+@@ -1151,15 +1150,18 @@
+ 
+ 
+ def _is_qwen_offset_norm(key):
+-    return "mtp." not in key and (
+-        key in ("model.norm.weight", "model.language_model.norm.weight")
+-        or key.endswith(
+-            (
+-                "input_layernorm.weight",
+-                "post_attention_layernorm.weight",
+-                "self_attn.q_norm.weight",
+-                "self_attn.k_norm.weight",
+-            )
++    return key in (
++        "model.norm.weight",
++        "model.language_model.norm.weight",
++        "mtp.norm.weight",
++        "mtp.pre_fc_norm_embedding.weight",
++        "mtp.pre_fc_norm_hidden.weight",
++    ) or key.endswith(
++        (
++            "input_layernorm.weight",
++            "post_attention_layernorm.weight",
++            "self_attn.q_norm.weight",
++            "self_attn.k_norm.weight",
+         )
+     )
+ 
+--- a/python/infinilm/server/inference_server.py
++++ b/python/infinilm/server/inference_server.py
+@@ -120,6 +120,9 @@
+     def __init__(
+         self,
+         model_path: str,
++        draft_model_path: Optional[str] = None,
++        num_draft_tokens: int = 4,
++        use_mtp: bool = False,
+         device: str = "cuda",
+         dtype: str = "float16",
+         tensor_parallel_size: int = 1,
+@@ -182,6 +185,9 @@
+             kv_transfer_config: Optional configuration for the KV transfer mechanism.
+         """
+         self.model_path = model_path
++        self.draft_model_path = draft_model_path
++        self.num_draft_tokens = num_draft_tokens
++        self.use_mtp = use_mtp
+         # vLLM-like served model id: directory name of model_path
+         self.model_id = os.path.basename(os.path.normpath(model_path)) or "model"
+         self.device = device
+@@ -238,6 +244,9 @@
+         async def lifespan(app: FastAPI):
+             self.engine = AsyncLLMEngine(
+                 model_path=self.model_path,
++                draft_model_path=self.draft_model_path,
++                num_draft_tokens=self.num_draft_tokens,
++                use_mtp=self.use_mtp,
+                 device=self.device,
+                 dtype=self.dtype,
+                 tensor_parallel_size=self.tensor_parallel_size,
+@@ -927,6 +936,9 @@
+ 
+     server = InferenceServer(
+         model_path=cfg.model,
++        draft_model_path=cfg.draft_model,
++        num_draft_tokens=cfg.num_draft_tokens,
++        use_mtp=cfg.use_mtp,
+         device=device,
+         dtype=cfg.dtype,
+         tensor_parallel_size=cfg.tp,

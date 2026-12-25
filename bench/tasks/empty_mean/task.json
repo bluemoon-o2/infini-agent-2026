@@ -1,0 +1,12 @@
+{
+  "id": "empty_mean",
+  "name": "空输入边界条件修复",
+  "domain": "general",
+  "fail_to_pass": [
+    "hidden_tests/test_hidden_empty.py"
+  ],
+  "pass_to_pass": [
+    "tests/test_mean.py"
+  ],
+  "protected_tests": "tests"
+}

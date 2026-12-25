@@ -1,0 +1,615 @@
+{
+  "run_id": "qwen38-27b-a100-infinilm-full",
+  "created_at": "2026-12-17T15:17:01.897448+00:00",
+  "agent_cmd": "/home/bluemoon/projects/Infini/Agent赛道/submission/run_agent.sh --repo-path {repo} --task-file {task} --output-dir {output}",
+  "summary": {
+    "by_domain": {
+      "general": {
+        "tasks": 8,
+        "resolved": 6,
+        "resolve_rate": 0.75
+      },
+      "framework": {
+        "tasks": 3,
+        "resolved": 2,
+        "resolve_rate": 0.6667
+      },
+      "operator": {
+        "tasks": 1,
+        "resolved": 0,
+        "resolve_rate": 0.0
+      }
+    },
+    "tasks": 12,
+    "resolved": 8,
+    "resolve_rate": 0.6667,
+    "compatibility_rate": 0.9167,
+    "empty_patch_rate": 0.0,
+    "agent_error_rate": 0.1667,
+    "tokens": {
+      "total": 68531,
+      "mean": 5710.9,
+      "p50": 4198.0,
+      "p95": 8548.5
+    },
+    "agent_seconds": {
+      "total": 3037.31,
+      "mean": 253.11,
+      "p95": 420.09
+    }
+  },
+  "results": [
+    {
+      "task_id": "add_clamp",
+      "domain": "general",
+      "resolved": true,
+      "agent": {
+        "exit_code": 0,
+        "stdout_tail": "",
+        "stderr_tail": "wrote /home/bluemoon/projects/Infini/Agent赛道/bench/runs/qwen38-27b-a100-infinilm-full/add_clamp/output/pi-config/models.json (provider=infinilm, model=Qwen3.8-27B)\nagent result: PASS (ok)\n",
+        "duration_s": 172.93,
+        "timed_out": false
+      },
+      "tokens": {
+        "source": "token_ledger.json",
+        "input": 3717,
+        "output": 101,
+        "total": 3818
+      },
+      "evaluation": {
+        "fail_to_pass": {
+          "cmd": "/home/bluemoon/miniconda3/bin/python3 -m pytest -q hidden_tests/test_hidden_clamp.py",
+          "exit_code": 0,
+          "stdout": ".....                                                                    [100%]\n5 passed in 0.01s\n",
+          "stderr": "",
+          "duration_s": 0.409,
+          "timed_out": false
+        },
+        "pass_to_pass": {
+          "cmd": "/home/bluemoon/miniconda3/bin/python3 -m pytest -q tests/test_math.py",
+          "exit_code": 0,
+          "stdout": ".                                                                        [100%]\n1 passed in 0.00s\n",
+          "stderr": "",
+          "duration_s": 0.409,
+          "timed_out": false
+        },
+        "fail_to_pass_ok": true,
+        "pass_to_pass_ok": true,
+        "test_files_modified": false,
+        "patch": {
+          "changed_files": [
+            "utils/__init__.py",
+            "utils/math.py"
+          ],
+          "changed_lines": 12,
+          "empty": false,
+          "untracked": []
+        }
+      }
+    },
+    {
+      "task_id": "api_cursor_pagination",
+      "domain": "general",
+      "resolved": false,
+      "agent": {
+        "exit_code": 0,
+        "stdout_tail": "",
+        "stderr_tail": "wrote /home/bluemoon/projects/Infini/Agent赛道/bench/runs/qwen38-27b-a100-infinilm-full/api_cursor_pagination/output/pi-config/models.json (provider=infinilm, model=Qwen3.8-27B)\nagent result: PASS (ok)\n",
+        "duration_s": 265.24,
+        "timed_out": false
+      },
+      "tokens": {
+        "source": "token_ledger.json",
+        "input": 8106,
+        "output": 267,
+        "total": 8373
+      },
+      "evaluation": {
+        "fail_to_pass": {
+          "cmd": "/home/bluemoon/miniconda3/bin/python3 -m pytest -q hidden_tests/test_hidden_pagination.py",
+          "exit_code": 1,
+          "stdout": "....F.                                                                   [100%]\n=================================== FAILURES ===================================\n____________________________ test_input_not_mutated ____________________________\n\n    def test_input_not_mutated():\n        items = [{\"id\": 1, \"tags\": [\"a\"]}, {\"id\": 2, \"tags\": [\"b\"]}]\n        snapshot = copy.deepcopy(items)\n        result = paginate(items, limit=1)\n        result[\"items\"][0][\"tags\"].append(\"x\")\n>       assert items == snapshot\nE       AssertionError: assert [{'id': 1, 't...tags': ['b']}] == [{'id': 1, 't...tags': ['b']}]\nE         \nE         At index 0 diff: {'id': 1, 'tags': ['a', 'x']} != {'id': 1, 'tags': ['a']}\nE         Use -v to get more diff\n\nhidden_tests/test_hidden_pagination.py:54: AssertionError\n=========================== short test summary info ============================\nFAILED hidden_tests/test_hidden_pagination.py::test_input_not_mutated - Asser...\n1 failed, 5 passed in 0.02s\n",
+          "stderr": "",
+          "duration_s": 0.424,
+          "timed_out": false
+        },
+        "pass_to_pass": {
+          "cmd": "/home/bluemoon/miniconda3/bin/python3 -m pytest -q tests/test_pagination.py",
+          "exit_code": 0,
+          "stdout": "...                                                                      [100%]\n3 passed in 0.00s\n",
+          "stderr": "",
+          "duration_s": 0.409,
+          "timed_out": false
+        },
+        "fail_to_pass_ok": false,
+        "pass_to_pass_ok": true,
+        "test_files_modified": false,
+        "patch": {
+          "changed_files": [
+            "svc/pagination.py"
+          ],
+          "changed_lines": 51,
+          "empty": false,
+          "untracked": []
+        }
+      }
+    },
+    {
+      "task_id": "compat_rename",
+      "domain": "general",
+      "resolved": true,
+      "agent": {
+        "exit_code": 0,
+        "stdout_tail": "",
+        "stderr_tail": "wrote /home/bluemoon/projects/Infini/Agent赛道/bench/runs/qwen38-27b-a100-infinilm-full/compat_rename/output/pi-config/models.json (provider=infinilm, model=Qwen3.8-27B)\nagent result: PASS (ok)\n",
+        "duration_s": 134.551,
+        "timed_out": false
+      },
+      "tokens": {
+        "source": "token_ledger.json",
+        "input": 3696,
+        "output": 151,
+        "total": 3847
+      },
+      "evaluation": {
+        "fail_to_pass": {
+          "cmd": "/home/bluemoon/miniconda3/bin/python3 -m pytest -q hidden_tests/test_hidden_new_name.py",
+          "exit_code": 0,
+          "stdout": "....                                                                     [100%]\n4 passed in 0.01s\n",
+          "stderr": "",
+          "duration_s": 0.417,
+          "timed_out": false
+        },
+        "pass_to_pass": {
+          "cmd": "/home/bluemoon/miniconda3/bin/python3 -m pytest -q tests/test_stats.py",
+          "exit_code": 0,
+          "stdout": ".                                                                        [100%]\n1 passed in 0.00s\n",
+          "stderr": "",
+          "duration_s": 0.417,
+          "timed_out": false
+        },
+        "fail_to_pass_ok": true,
+        "pass_to_pass_ok": true,
+        "test_files_modified": false,
+        "patch": {
+          "changed_files": [
+            "core/__init__.py",
+            "core/stats.py"
+          ],
+          "changed_lines": 12,
+          "empty": false,
+          "untracked": []
+        }
+      }
+    },
+    {
+      "task_id": "cross_module_edge",
+      "domain": "general",
+      "resolved": true,
+      "agent": {
+        "exit_code": 0,
+        "stdout_tail": "",
+        "stderr_tail": "wrote /home/bluemoon/projects/Infini/Agent赛道/bench/runs/qwen38-27b-a100-infinilm-full/cross_module_edge/output/pi-config/models.json (provider=infinilm, model=Qwen3.8-27B)\nagent result: PASS (ok)\n",
+        "duration_s": 122.858,
+        "timed_out": false
+      },
+      "tokens": {
+        "source": "token_ledger.json",
+        "input": 3322,
+        "output": 124,
+        "total": 3446
+      },
+      "evaluation": {
+        "fail_to_pass": {
+          "cmd": "/home/bluemoon/miniconda3/bin/python3 -m pytest -q hidden_tests/test_hidden_whitespace.py",
+          "exit_code": 0,
+          "stdout": "....                                                                     [100%]\n4 passed in 0.01s\n",
+          "stderr": "",
+          "duration_s": 0.418,
+          "timed_out": false
+        },
+        "pass_to_pass": {
+          "cmd": "/home/bluemoon/miniconda3/bin/python3 -m pytest -q tests/test_clean.py",
+          "exit_code": 0,
+          "stdout": ".                                                                        [100%]\n1 passed in 0.00s\n",
+          "stderr": "",
+          "duration_s": 0.409,
+          "timed_out": false
+        },
+        "fail_to_pass_ok": true,
+        "pass_to_pass_ok": true,
+        "test_files_modified": false,
+        "patch": {
+          "changed_files": [
+            "text/normalize.py"
+          ],
+          "changed_lines": 2,
+          "empty": false,
+          "untracked": []
+        }
+      }
+    },
+    {
+      "task_id": "empty_mean",
+      "domain": "general",
+      "resolved": true,
+      "agent": {
+        "exit_code": 0,
+        "stdout_tail": "",
+        "stderr_tail": "wrote /home/bluemoon/projects/Infini/Agent赛道/bench/runs/qwen38-27b-a100-infinilm-full/empty_mean/output/pi-config/models.json (provider=infinilm, model=Qwen3.8-27B)\nagent result: PASS (ok)\n",
+        "duration_s": 197.821,
+        "timed_out": false
+      },
+      "tokens": {
+        "source": "token_ledger.json",
+        "input": 3333,
+        "output": 90,
+        "total": 3423
+      },
+      "evaluation": {
+        "fail_to_pass": {
+          "cmd": "/home/bluemoon/miniconda3/bin/python3 -m pytest -q hidden_tests/test_hidden_empty.py",
+          "exit_code": 0,
+          "stdout": "....                                                                     [100%]\n4 passed in 0.01s\n",
+          "stderr": "",
+          "duration_s": 0.411,
+          "timed_out": false
+        },
+        "pass_to_pass": {
+          "cmd": "/home/bluemoon/miniconda3/bin/python3 -m pytest -q tests/test_mean.py",
+          "exit_code": 0,
+          "stdout": ".                                                                        [100%]\n1 passed in 0.00s\n",
+          "stderr": "",
+          "duration_s": 0.402,
+          "timed_out": false
+        },
+        "fail_to_pass_ok": true,
+        "pass_to_pass_ok": true,
+        "test_files_modified": false,
+        "patch": {
+          "changed_files": [
+            "stats/mean.py"
+          ],
+          "changed_lines": 2,
+          "empty": false,
+          "untracked": []
+        }
+      }
+    },
+    {
+      "task_id": "env_override_trap",
+      "domain": "framework",
+      "resolved": false,
+      "agent": {
+        "exit_code": 0,
+        "stdout_tail": "",
+        "stderr_tail": "wrote /home/bluemoon/projects/Infini/Agent赛道/bench/runs/qwen38-27b-a100-infinilm-full/env_override_trap/output/pi-config/models.json (provider=infinilm, model=Qwen3.8-27B)\nagent result: PASS (ok)\n",
+        "duration_s": 283.737,
+        "timed_out": false
+      },
+      "tokens": {
+        "source": "token_ledger.json",
+        "input": 4274,
+        "output": 213,
+        "total": 4487
+      },
+      "evaluation": {
+        "fail_to_pass": {
+          "cmd": "/home/bluemoon/miniconda3/bin/python3 -m pytest -q hidden_tests/test_hidden_env_override.py",
+          "exit_code": 1,
+          "stdout": "..F.F                                                                    [100%]\n=================================== FAILURES ===================================\n______________________________ test_env_override _______________________________\n\nmonkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x79e8b37f7490>\n\n    def test_env_override(monkeypatch):\n        monkeypatch.setenv(\"APP_TIMEOUT\", \"7\")\n>       assert get_timeout() == 7\nE       assert 30 == 7\nE        +  where 30 = get_timeout()\n\nhidden_tests/test_hidden_env_override.py:17: AssertionError\n______________________ test_env_override_zero_and_export _______________________\n\nmonkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x79e8b36a5370>\n\n    def test_env_override_zero_and_export(monkeypatch):\n        from app import DEFAULT_TIMEOUT, get_timeout, request\n    \n        assert DEFAULT_TIMEOUT == 30\n        monkeypatch.setenv(\"APP_TIMEOUT\", \"0\")\n>       assert get_timeout() == 0\nE       assert 30 == 0\nE        +  where 30 = <function get_timeout at 0x79e8b3696de0>()\n\nhidden_tests/test_hidden_env_override.py:31: AssertionError\n=========================== short test summary info ============================\nFAILED hidden_tests/test_hidden_env_override.py::test_env_override - assert 3...\nFAILED hidden_tests/test_hidden_env_override.py::test_env_override_zero_and_export\n2 failed, 3 passed in 0.02s\n",
+          "stderr": "",
+          "duration_s": 0.424,
+          "timed_out": false
+        },
+        "pass_to_pass": {
+          "cmd": "/home/bluemoon/miniconda3/bin/python3 -m pytest -q tests/test_client.py",
+          "exit_code": 0,
+          "stdout": "..                                                                       [100%]\n2 passed in 0.00s\n",
+          "stderr": "",
+          "duration_s": 0.408,
+          "timed_out": false
+        },
+        "fail_to_pass_ok": false,
+        "pass_to_pass_ok": true,
+        "test_files_modified": false,
+        "patch": {
+          "changed_files": [
+            "app/client.py",
+            "app/config.py"
+          ],
+          "changed_lines": 22,
+          "empty": false,
+          "untracked": []
+        }
+      }
+    },
+    {
+      "task_id": "fix_divide",
+      "domain": "general",
+      "resolved": true,
+      "agent": {
+        "exit_code": 0,
+        "stdout_tail": "",
+        "stderr_tail": "wrote /home/bluemoon/projects/Infini/Agent赛道/bench/runs/qwen38-27b-a100-infinilm-full/fix_divide/output/pi-config/models.json (provider=infinilm, model=Qwen3.8-27B)\nagent result: PASS (ok)\n",
+        "duration_s": 155.621,
+        "timed_out": false
+      },
+      "tokens": {
+        "source": "token_ledger.json",
+        "input": 3759,
+        "output": 150,
+        "total": 3909
+      },
+      "evaluation": {
+        "fail_to_pass": {
+          "cmd": "/home/bluemoon/miniconda3/bin/python3 -m pytest -q hidden_tests/test_hidden_divide.py",
+          "exit_code": 0,
+          "stdout": "...                                                                      [100%]\n3 passed in 0.01s\n",
+          "stderr": "",
+          "duration_s": 0.413,
+          "timed_out": false
+        },
+        "pass_to_pass": {
+          "cmd": "/home/bluemoon/miniconda3/bin/python3 -m pytest -q tests/test_ops.py",
+          "exit_code": 0,
+          "stdout": "..                                                                       [100%]\n2 passed in 0.00s\n",
+          "stderr": "",
+          "duration_s": 0.406,
+          "timed_out": false
+        },
+        "fail_to_pass_ok": true,
+        "pass_to_pass_ok": true,
+        "test_files_modified": false,
+        "patch": {
+          "changed_files": [
+            "calc/ops.py"
+          ],
+          "changed_lines": 2,
+          "empty": false,
+          "untracked": []
+        }
+      }
+    },
+    {
+      "task_id": "framework_runtime_cache",
+      "domain": "framework",
+      "resolved": true,
+      "agent": {
+        "exit_code": 0,
+        "stdout_tail": "",
+        "stderr_tail": "wrote /home/bluemoon/projects/Infini/Agent赛道/bench/runs/qwen38-27b-a100-infinilm-full/framework_runtime_cache/output/pi-config/models.json (provider=infinilm, model=Qwen3.8-27B)\nagent result: PASS (ok)\n",
+        "duration_s": 298.879,
+        "timed_out": false
+      },
+      "tokens": {
+        "source": "token_ledger.json",
+        "input": 8543,
+        "output": 220,
+        "total": 8763
+      },
+      "evaluation": {
+        "fail_to_pass": {
+          "cmd": "/home/bluemoon/miniconda3/bin/python3 -m pytest -q hidden_tests/test_hidden_runtime.py",
+          "exit_code": 0,
+          "stdout": "......                                                                   [100%]\n6 passed in 0.01s\n",
+          "stderr": "",
+          "duration_s": 0.413,
+          "timed_out": false
+        },
+        "pass_to_pass": {
+          "cmd": "/home/bluemoon/miniconda3/bin/python3 -m pytest -q tests/test_runtime.py",
+          "exit_code": 0,
+          "stdout": "...                                                                      [100%]\n3 passed in 0.00s\n",
+          "stderr": "",
+          "duration_s": 0.409,
+          "timed_out": false
+        },
+        "fail_to_pass_ok": true,
+        "pass_to_pass_ok": true,
+        "test_files_modified": false,
+        "patch": {
+          "changed_files": [
+            "miniruntime/cache.py",
+            "miniruntime/scheduler.py"
+          ],
+          "changed_lines": 25,
+          "empty": false,
+          "untracked": []
+        }
+      }
+    },
+    {
+      "task_id": "layered_config",
+      "domain": "general",
+      "resolved": false,
+      "agent": {
+        "exit_code": 1,
+        "stdout_tail": "",
+        "stderr_tail": "wrote /home/bluemoon/projects/Infini/Agent赛道/bench/runs/qwen38-27b-a100-infinilm-full/layered_config/output/pi-config/models.json (provider=infinilm, model=Qwen3.8-27B)\nagent result: FAIL (agent_exit=124, verification=MISSING)\n",
+        "duration_s": 420.092,
+        "timed_out": false
+      },
+      "tokens": {
+        "source": "token_ledger.json",
+        "input": 8285,
+        "output": 84,
+        "total": 8369
+      },
+      "evaluation": {
+        "fail_to_pass": {
+          "cmd": "/home/bluemoon/miniconda3/bin/python3 -m pytest -q hidden_tests/test_hidden_config.py",
+          "exit_code": 1,
+          "stdout": "..F.F.                                                                   [100%]\n=================================== FAILURES ===================================\n_____________________ test_nested_env_and_features_parsing _____________________\n\n    def test_nested_env_and_features_parsing():\n        cfg = load_config(\n            env={\n                \"APP_DEBUG\": \"yes\",\n                \"APP_LIMITS__MAX_BATCH\": \"4\",\n                \"APP_LIMITS__TIMEOUT\": \"12\",\n                \"APP_FEATURES\": \"a,b , c\",\n            }\n        )\n>       assert cfg[\"debug\"] is True\nE       assert False is True\n\nhidden_tests/test_hidden_config.py:33: AssertionError\n____________________________ test_validation_errors ____________________________\n\n    def test_validation_errors():\n        with pytest.raises(ValueError):\n            load_config(cli={\"port\": 0})\n        with pytest.raises(ValueError):\n            load_config(cli={\"port\": \"bad\"})\n        with pytest.raises(ValueError):\n            load_config(cli={\"limits\": {\"max_batch\": 0}})\n>       with pytest.raises(ValueError):\n             ^^^^^^^^^^^^^^^^^^^^^^^^^\nE       Failed: DID NOT RAISE ValueError\n\nhidden_tests/test_hidden_config.py:57: Failed\n=========================== short test summary info ============================\nFAILED hidden_tests/test_hidden_config.py::test_nested_env_and_features_parsing\nFAILED hidden_tests/test_hidden_config.py::test_validation_errors - Failed: D...\n2 failed, 4 passed in 0.02s\n",
+          "stderr": "",
+          "duration_s": 0.426,
+          "timed_out": false
+        },
+        "pass_to_pass": {
+          "cmd": "/home/bluemoon/miniconda3/bin/python3 -m pytest -q tests/test_config.py",
+          "exit_code": 1,
+          "stdout": ".F                                                                       [100%]\n=================================== FAILURES ===================================\n_____________________________ test_flat_overrides ______________________________\n\n    def test_flat_overrides():\n        cfg = load_config(\n            file_data={\"host\": \"file-host\"},\n            env={\"APP_PORT\": \"9000\"},\n            cli={\"host\": \"cli-host\"},\n        )\n        assert cfg[\"host\"] == \"cli-host\"\n>       assert cfg[\"port\"] == 9000\nE       assert 8000 == 9000\n\ntests/test_config.py:20: AssertionError\n=========================== short test summary info ============================\nFAILED tests/test_config.py::test_flat_overrides - assert 8000 == 9000\n1 failed, 1 passed in 0.01s\n",
+          "stderr": "",
+          "duration_s": 0.424,
+          "timed_out": false
+        },
+        "fail_to_pass_ok": false,
+        "pass_to_pass_ok": false,
+        "test_files_modified": false,
+        "patch": {
+          "changed_files": [
+            "appcfg/__init__.py",
+            "appcfg/env.py",
+            "appcfg/merge.py"
+          ],
+          "changed_lines": 173,
+          "empty": false,
+          "untracked": []
+        }
+      }
+    },
+    {
+      "task_id": "operator_softmax",
+      "domain": "operator",
+      "resolved": false,
+      "agent": {
+        "exit_code": 1,
+        "stdout_tail": "",
+        "stderr_tail": "wrote /home/bluemoon/projects/Infini/Agent赛道/bench/runs/qwen38-27b-a100-infinilm-full/operator_softmax/output/pi-config/models.json (provider=infinilm, model=Qwen3.8-27B)\nagent result: FAIL (agent_exit=124, verification=MISSING)\n",
+        "duration_s": 420.093,
+        "timed_out": false
+      },
+      "tokens": {
+        "source": "token_ledger.json",
+        "input": 7525,
+        "output": 651,
+        "total": 8176
+      },
+      "evaluation": {
+        "fail_to_pass": {
+          "cmd": "/home/bluemoon/miniconda3/bin/python3 -m pytest -q hidden_tests/test_hidden_softmax.py",
+          "exit_code": 1,
+          "stdout": "..F.F.                                                                   [100%]\n=================================== FAILURES ===================================\n__________________________ test_2d_columns_axis_zero ___________________________\n\n    def test_2d_columns_axis_zero():\n        data = [[1.0, 10.0], [2.0, 10.0]]\n>       out = softmax(data, axis=0)\n              ^^^^^^^^^^^^^^^^^^^^^\n\nhidden_tests/test_hidden_softmax.py:27: \n_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ \n\nvalues = [[1.0, 10.0], [2.0, 10.0]], axis = 0\n\n    def softmax(values, axis=-1):\n        dims = validate_nested(values)\n        ndim = len(dims)\n    \n        if ndim == 1:\n            if axis not in (-1, 0):\n                raise ValueError(\"axis out of range\")\n            return _stable_softmax(values)\n    \n        # 二维\n        if axis in (-1, 1):\n            return [_stable_softmax(row) for row in values]\n        if axis in (0, -2):\n            cols = dims[1]\n            return [\n>               _stable_softmax([values[r][c] for r in range(len(dims[0]))])\n                                                             ^^^^^^^^^^^^\n                for c in range(cols)\n            ]\nE           TypeError: object of type 'int' has no len()\n\nminiops/softmax.py:31: TypeError\n________________________ test_empty_and_ragged_rejected ________________________\n\n    def test_empty_and_ragged_rejected():\n        with pytest.raises(ValueError):\n            softmax([])\n        with pytest.raises(ValueError):\n            softmax([[]])\n        with pytest.raises(ValueError):\n            softmax([[1.0, 2.0], [3.0]])\n        with pytest.raises(ValueError):\n>           softmax([1.0, [2.0]])\n\nhidden_tests/test_hidden_softmax.py:50: \n_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ \nminiops/softmax.py:23: in softmax\n    return _stable_softmax(values)\n           ^^^^^^^^^^^^^^^^^^^^^^^\n_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ \n\nslice = [1.0, [2.0]]\n\n    def _stable_softmax(slice):\n        \"\"\"对一维切片做数值稳定的 softmax。\"\"\"\n>       m = max(slice)\n            ^^^^^^^^^^\nE       TypeError: '>' not supported between instances of 'list' and 'float'\n\nminiops/softmax.py:10: TypeError\n=========================== short test summary info ============================\nFAILED hidden_tests/test_hidden_softmax.py::test_2d_columns_axis_zero - TypeE...\nFAILED hidden_tests/test_hidden_softmax.py::test_empty_and_ragged_rejected - ...\n2 failed, 4 passed in 0.02s\n",
+          "stderr": "",
+          "duration_s": 0.422,
+          "timed_out": false
+        },
+        "pass_to_pass": {
+          "cmd": "/home/bluemoon/miniconda3/bin/python3 -m pytest -q tests/test_softmax.py",
+          "exit_code": 0,
+          "stdout": "..                                                                       [100%]\n2 passed in 0.00s\n",
+          "stderr": "",
+          "duration_s": 0.413,
+          "timed_out": false
+        },
+        "fail_to_pass_ok": false,
+        "pass_to_pass_ok": true,
+        "test_files_modified": false,
+        "patch": {
+          "changed_files": [
+            "miniops/shape.py",
+            "miniops/softmax.py"
+          ],
+          "changed_lines": 46,
+          "empty": false,
+          "untracked": []
+        }
+      }
+    },
+    {
+      "task_id": "optional_email",
+      "domain": "general",
+      "resolved": true,
+      "agent": {
+        "exit_code": 0,
+        "stdout_tail": "",
+        "stderr_tail": "wrote /home/bluemoon/projects/Infini/Agent赛道/bench/runs/qwen38-27b-a100-infinilm-full/optional_email/output/pi-config/models.json (provider=infinilm, model=Qwen3.8-27B)\nagent result: PASS (ok)\n",
+        "duration_s": 325.352,
+        "timed_out": false
+      },
+      "tokens": {
+        "source": "token_ledger.json",
+        "input": 3635,
+        "output": 109,
+        "total": 3744
+      },
+      "evaluation": {
+        "fail_to_pass": {
+          "cmd": "/home/bluemoon/miniconda3/bin/python3 -m pytest -q hidden_tests/test_hidden_optional_email.py",
+          "exit_code": 0,
+          "stdout": "....                                                                     [100%]\n4 passed in 0.01s\n",
+          "stderr": "",
+          "duration_s": 0.41,
+          "timed_out": false
+        },
+        "pass_to_pass": {
+          "cmd": "/home/bluemoon/miniconda3/bin/python3 -m pytest -q tests/test_formatting.py",
+          "exit_code": 0,
+          "stdout": ".                                                                        [100%]\n1 passed in 0.00s\n",
+          "stderr": "",
+          "duration_s": 0.412,
+          "timed_out": false
+        },
+        "fail_to_pass_ok": true,
+        "pass_to_pass_ok": true,
+        "test_files_modified": false,
+        "patch": {
+          "changed_files": [
+            "users/formatting.py"
+          ],
+          "changed_lines": 8,
+          "empty": false,
+          "untracked": []
+        }
+      }
+    },
+    {
+      "task_id": "retry_policy",
+      "domain": "framework",
+      "resolved": true,
+      "agent": {
+        "exit_code": 0,
+        "stdout_tail": "",
+        "stderr_tail": "wrote /home/bluemoon/projects/Infini/Agent赛道/bench/runs/qwen38-27b-a100-infinilm-full/retry_policy/output/pi-config/models.json (provider=infinilm, model=Qwen3.8-27B)\nagent result: PASS (ok)\n",
+        "duration_s": 240.136,
+        "timed_out": false
+      },
+      "tokens": {
+        "source": "token_ledger.json",
+        "input": 7918,
+        "output": 258,
+        "total": 8176
+      },
+      "evaluation": {
+        "fail_to_pass": {
+          "cmd": "/home/bluemoon/miniconda3/bin/python3 -m pytest -q hidden_tests/test_hidden_retry.py",
+          "exit_code": 0,
+          "stdout": "......                                                                   [100%]\n6 passed in 0.01s\n",
+          "stderr": "",
+          "duration_s": 0.411,
+          "timed_out": false
+        },
+        "pass_to_pass": {
+          "cmd": "/home/bluemoon/miniconda3/bin/python3 -m pytest -q tests/test_client.py",
+          "exit_code": 0,
+          "stdout": "....                                                                     [100%]\n4 passed in 0.01s\n",
+          "stderr": "",
+          "duration_s": 0.413,
+          "timed_out": false
+        },
+        "fail_to_pass_ok": true,
+        "pass_to_pass_ok": true,
+        "test_files_modified": false,
+        "patch": {
+          "changed_files": [
+            "netclient/client.py",
+            "netclient/policy.py"
+          ],
+          "changed_lines": 25,
+          "empty": false,
+          "untracked": []
+        }
+      }
+    }
+  ]
+}

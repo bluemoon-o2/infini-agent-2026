@@ -1,0 +1,114 @@
+diff --git a/appcfg/__init__.py b/appcfg/__init__.py
+index e55bec2..0a4eb3e 100644
+--- a/appcfg/__init__.py
++++ b/appcfg/__init__.py
+@@ -5,6 +5,27 @@ from .env import read_env
+ from .merge import merge
+ 
+ 
++def _validate(cfg):
++    port = cfg.get("port")
++    if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
++        raise ValueError("port must be an integer in 1..65535")
++    if not isinstance(cfg.get("debug"), bool):
++        raise ValueError("debug must be a boolean")
++    if not isinstance(cfg.get("host"), str) or not cfg["host"]:
++        raise ValueError("host must be a non-empty string")
++    if not isinstance(cfg.get("features"), list):
++        raise ValueError("features must be a list")
++    limits = cfg.get("limits")
++    if not isinstance(limits, dict):
++        raise ValueError("limits must be a mapping")
++    max_batch = limits.get("max_batch")
++    if isinstance(max_batch, bool) or not isinstance(max_batch, int) or max_batch <= 0:
++        raise ValueError("limits.max_batch must be a positive integer")
++    timeout = limits.get("timeout")
++    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
++        raise ValueError("limits.timeout must be a positive number")
++
++
+ def load_config(cli=None, env=None, file_data=None):
+     cfg = deepcopy(DEFAULTS)
+     if file_data:
+@@ -12,6 +33,7 @@ def load_config(cli=None, env=None, file_data=None):
+     cfg = merge(cfg, read_env(env or {}))
+     if cli:
+         cfg = merge(cfg, cli)
++    _validate(cfg)
+     return cfg
+ 
+ 
+diff --git a/appcfg/env.py b/appcfg/env.py
+index e40e010..71ff405 100644
+--- a/appcfg/env.py
++++ b/appcfg/env.py
+@@ -1,7 +1,39 @@
++from copy import deepcopy
++
++from .defaults import DEFAULTS
++
++
++def _to_bool(raw):
++    if isinstance(raw, bool):
++        return raw
++    text = str(raw).strip().lower()
++    if text in {"true", "1", "yes", "on"}:
++        return True
++    if text in {"false", "0", "no", "off"}:
++        return False
++    raise ValueError(f"invalid boolean value: {raw!r}")
++
++
+ def read_env(env):
+     parsed = {}
+-    if "APP_HOST" in env:
+-        parsed["host"] = env["APP_HOST"]
+-    if "APP_PORT" in env:
+-        parsed["port"] = int(env["APP_PORT"])
++    for key, value in env.items():
++        if not key.startswith("APP_"):
++            continue
++        path = key[len("APP_"):]
++        parts = [part.lower() for part in path.split("__")]
++        node = parsed
++        for part in parts[:-1]:
++            node = node.setdefault(part, {})
++        leaf = parts[-1]
++        if leaf == "debug":
++            node[leaf] = _to_bool(value)
++        elif leaf in {"port", "max_batch", "timeout"}:
++            try:
++                node[leaf] = int(value) if leaf != "timeout" or str(value).strip().lstrip("-").isdigit() else float(value)
++            except (TypeError, ValueError) as exc:
++                raise ValueError(f"invalid number for {key}: {value!r}") from exc
++        elif leaf == "host":
++            node[leaf] = str(value)
++        elif leaf == "features":
++            node[leaf] = [] if str(value).strip() == "" else [x.strip() for x in str(value).split(",") if x.strip()]
+     return parsed
+diff --git a/appcfg/merge.py b/appcfg/merge.py
+index aa05362..0cca3bf 100644
+--- a/appcfg/merge.py
++++ b/appcfg/merge.py
+@@ -1,4 +1,19 @@
++def _is_mapping(value):
++    return isinstance(value, dict)
++
++
+ def merge(base, override):
+-    result = dict(base)
+-    result.update(override)
++    result = deepcopy(base) if _is_mapping(base) else base
++    if not _is_mapping(override):
++        return override
++    if not _is_mapping(base):
++        result = {}
++    for key, value in override.items():
++        if key in result and _is_mapping(result[key]) and _is_mapping(value):
++            result[key] = merge(result[key], value)
++        else:
++            result[key] = deepcopy(value)
+     return result
++
++
++from copy import deepcopy

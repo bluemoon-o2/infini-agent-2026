@@ -1,0 +1,65 @@
+diff --git a/miniops/shape.py b/miniops/shape.py
+index aa0f651..2b774c3 100644
+--- a/miniops/shape.py
++++ b/miniops/shape.py
+@@ -2,10 +2,21 @@
+ 
+ 
+ def validate_nested(values):
+-    """返回嵌套序列的形状；当前只做最基本的检查。"""
++    """校验一维/二维矩形非空嵌套序列并返回形状。"""
+     if not isinstance(values, (list, tuple)) or len(values) == 0:
+         raise ValueError("input must be a non-empty sequence")
+     first = values[0]
+     if isinstance(first, (list, tuple)):
+-        return (len(values), len(first))
++        width = len(first)
++        if width == 0:
++            raise ValueError("rows must be non-empty")
++        for row in values:
++            if not isinstance(row, (list, tuple)):
++                raise ValueError("ragged input")
++            if len(row) != width:
++                raise ValueError("ragged input")
++        return (len(values), width)
++    for value in values:
++        if isinstance(value, (list, tuple)):
++            raise ValueError("ragged input")
+     return (len(values),)
+diff --git a/miniops/softmax.py b/miniops/softmax.py
+index ab642ef..ed99562 100644
+--- a/miniops/softmax.py
++++ b/miniops/softmax.py
+@@ -5,16 +5,25 @@ import math
+ from .shape import validate_nested
+ 
+ 
++def _softmax_1d(vector):
++    peak = max(vector)
++    exps = [math.exp(value - peak) for value in vector]
++    total = sum(exps)
++    return [value / total for value in exps]
++
++
+ def softmax(values, axis=-1):
+     dims = validate_nested(values)
+     if len(dims) == 1:
+         if axis not in (-1, 0):
+             raise ValueError("axis out of range")
+-        exps = [math.exp(v) for v in values]
+-        total = sum(exps)
+-        return [e / total for e in exps]
++        return _softmax_1d([float(v) for v in values])
+ 
+-    row = values[0]
+-    exps = [math.exp(v) for v in row]
+-    total = sum(exps)
+-    return [e / total for e in exps]
++    rows, cols = dims
++    if axis in (-1, 1):
++        return [_softmax_1d([float(v) for v in row]) for row in values]
++    if axis in (0, -2):
++        columns = [[float(values[r][c]) for r in range(rows)] for c in range(cols)]
++        normalized = [_softmax_1d(col) for col in columns]
++        return [[normalized[c][r] for c in range(cols)] for r in range(rows)]
++    raise ValueError("axis out of range")

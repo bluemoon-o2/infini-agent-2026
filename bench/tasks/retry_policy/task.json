@@ -1,0 +1,12 @@
+{
+  "id": "retry_policy",
+  "name": "客户端重试策略：幂等性 + 指数退避 + Retry-After",
+  "domain": "framework",
+  "fail_to_pass": [
+    "hidden_tests/test_hidden_retry.py"
+  ],
+  "pass_to_pass": [
+    "tests/test_client.py"
+  ],
+  "protected_tests": "tests"
+}

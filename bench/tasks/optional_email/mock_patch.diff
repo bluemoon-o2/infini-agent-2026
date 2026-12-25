@@ -1,0 +1,16 @@
+diff --git a/users/formatting.py b/users/formatting.py
+index 9cf5fbe..fe0a521 100644
+--- a/users/formatting.py
++++ b/users/formatting.py
+@@ -2,5 +2,9 @@
+ 
+ 
+ def format_user(user):
+-    """返回 "姓名 <邮箱>" 形式的展示文本。"""
+-    return f"{user['name']} <{user['email']}>"
++    """返回 "姓名 <邮箱>"；email 缺省时只返回姓名。"""
++    name = user["name"]
++    email = user.get("email")
++    if email is None:
++        return name
++    return f"{name} <{email}>"

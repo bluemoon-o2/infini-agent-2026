@@ -1,0 +1,12 @@
+{
+  "id": "compat_rename",
+  "name": "跨模块重命名并保持兼容",
+  "domain": "general",
+  "fail_to_pass": [
+    "hidden_tests/test_hidden_new_name.py"
+  ],
+  "pass_to_pass": [
+    "tests/test_stats.py"
+  ],
+  "protected_tests": "tests"
+}

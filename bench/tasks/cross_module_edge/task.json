@@ -1,0 +1,12 @@
+{
+  "id": "cross_module_edge",
+  "name": "跨模块定位 + 混合空白边界",
+  "domain": "general",
+  "fail_to_pass": [
+    "hidden_tests/test_hidden_whitespace.py"
+  ],
+  "pass_to_pass": [
+    "tests/test_clean.py"
+  ],
+  "protected_tests": "tests"
+}

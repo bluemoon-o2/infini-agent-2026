@@ -1,0 +1,10 @@
+diff --git a/text/normalize.py b/text/normalize.py
+index 6814d49..84f5acd 100644
+--- a/text/normalize.py
++++ b/text/normalize.py
+@@ -3,4 +3,4 @@
+ 
+ def collapse_ws(value):
+     """把空白折叠成单个空格。"""
+-    return " ".join(value.split(" "))
++    return " ".join(value.split())

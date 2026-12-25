@@ -1,0 +1,13 @@
+diff --git a/stats/mean.py b/stats/mean.py
+index 67b2378..0e327ce 100644
+--- a/stats/mean.py
++++ b/stats/mean.py
+@@ -2,5 +2,7 @@
+ 
+ 
+ def mean(values):
+-    """返回序列的平均值。"""
++    """返回序列的平均值；空序列返回 0。"""
++    if not values:
++        return 0
+     return sum(values) / len(values)

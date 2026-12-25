@@ -1,0 +1,32 @@
+diff --git a/app/client.py b/app/client.py
+index d4ed43a..ee78368 100644
+--- a/app/client.py
++++ b/app/client.py
+@@ -1,9 +1,17 @@
+ """请求客户端。"""
+ 
++import os
++
+ from .config import DEFAULT_TIMEOUT
+ 
+ 
+ def get_timeout():
++    value = os.environ.get("APP_TIMEOUT")
++    if value is not None:
++        try:
++            return int(value)
++        except ValueError:
++            pass
+     return DEFAULT_TIMEOUT
+ 
+ 
+diff --git a/app/config.py b/app/config.py
+index d47b6ba..8c8db7c 100644
+--- a/app/config.py
++++ b/app/config.py
+@@ -1,4 +1,4 @@
+ """应用默认配置。"""
+ 
+ DEFAULT_RETRIES = 5
+-DEFAULT_TIMEOUT = 5  # 单位：秒
++DEFAULT_TIMEOUT = 30  # 单位：秒

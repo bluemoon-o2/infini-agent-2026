@@ -1,0 +1,12 @@
+{
+  "id": "env_override_trap",
+  "name": "相似常量陷阱 + 环境变量覆盖",
+  "domain": "framework",
+  "fail_to_pass": [
+    "hidden_tests/test_hidden_env_override.py"
+  ],
+  "pass_to_pass": [
+    "tests/test_client.py"
+  ],
+  "protected_tests": "tests"
+}

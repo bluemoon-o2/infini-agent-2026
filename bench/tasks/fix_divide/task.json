@@ -1,0 +1,12 @@
+{
+  "id": "fix_divide",
+  "name": "修复 divide 实现错误",
+  "domain": "general",
+  "fail_to_pass": [
+    "hidden_tests/test_hidden_divide.py"
+  ],
+  "pass_to_pass": [
+    "tests/test_ops.py"
+  ],
+  "protected_tests": "tests"
+}

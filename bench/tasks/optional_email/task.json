@@ -1,0 +1,12 @@
+{
+  "id": "optional_email",
+  "name": "可选字段兼容",
+  "domain": "general",
+  "fail_to_pass": [
+    "hidden_tests/test_hidden_optional_email.py"
+  ],
+  "pass_to_pass": [
+    "tests/test_formatting.py"
+  ],
+  "protected_tests": "tests"
+}

@@ -1,0 +1,10 @@
+diff --git a/calc/ops.py b/calc/ops.py
+index eecddc1..989d187 100644
+--- a/calc/ops.py
++++ b/calc/ops.py
+@@ -11,4 +11,4 @@ def multiply(a, b):
+ 
+ def divide(a, b):
+     """返回 a 除以 b 的结果。"""
+-    return a + b  # BUG: 这里错误地做了加法
++    return a / b

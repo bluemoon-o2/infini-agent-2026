@@ -1,0 +1,26 @@
+diff --git a/core/__init__.py b/core/__init__.py
+index 4067240..12fbadb 100644
+--- a/core/__init__.py
++++ b/core/__init__.py
+@@ -1,3 +1,3 @@
+-from .stats import legacy_sum
++from .stats import legacy_sum, sum_values
+ 
+-__all__ = ["legacy_sum"]
++__all__ = ["sum_values", "legacy_sum"]
+diff --git a/core/stats.py b/core/stats.py
+index 2fea8fb..3b6585f 100644
+--- a/core/stats.py
++++ b/core/stats.py
+@@ -1,6 +1,10 @@
+ """统计相关函数。"""
+ 
+ 
+-def legacy_sum(values):
++def sum_values(values):
+     """返回序列元素之和。"""
+     return sum(values)
++
++
++# 向后兼容：旧名称继续指向同一个函数对象
++legacy_sum = sum_values
